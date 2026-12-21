@@ -24,6 +24,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from mcp_broker import chat_metrics
 from mcp_broker.auth import (
     AuthError,
     ForbiddenError,
@@ -87,6 +88,8 @@ class ChatResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    llm_provider: str = Field(description="openai or local (LLM_PROVIDER).")
+    llm_model: str
     tools: int
     read_only_tools: int
 
@@ -117,6 +120,7 @@ def _debug_enabled() -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    chat_metrics.configure_logging()
 
     if auth_disabled():
         print(
@@ -145,7 +149,8 @@ async def lifespan(app: FastAPI):
 
         print(
             f"Factigent chat API ready: {state.resources.tool_count} tools, "
-            f"{state.resources.read_only_tool_count} read-only."
+            f"{state.resources.read_only_tool_count} read-only. "
+            f"LLM: {state.resources.llm_model} ({state.resources.llm_provider})."
         )
 
         yield
@@ -179,6 +184,8 @@ async def root() -> dict[str, str]:
 async def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
+        llm_provider=state.resources.llm_provider,
+        llm_model=state.resources.llm_model,
         tools=state.resources.tool_count,
         read_only_tools=state.resources.read_only_tool_count,
     )
@@ -268,35 +275,53 @@ async def chat(
     request: ChatRequest,
     identity: Identity = Depends(current_identity),
 ) -> ChatResponse:
+    with chat_metrics.collect() as metrics:
+        try:
+            response = await _answer(request, identity, metrics)
+        except HTTPException as exc:
+            metrics.status = f"http_{exc.status_code}"
+            raise
+        metrics.status = response.status
+        return response
+
+
+async def _answer(
+    request: ChatRequest,
+    identity: Identity,
+    metrics: chat_metrics.ChatMetrics,
+) -> ChatResponse:
     user_id = identity.user_id
     user = _user_context(identity)
     store = state.conversation_store
 
     conversation_id = request.conversation_id
 
-    if conversation_id:
-        try:
-            exists = await store.exists(
+    with chat_metrics.step("load_conversation"):
+        if conversation_id:
+            try:
+                exists = await store.exists(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                )
+            except ValueError:
+                raise HTTPException(
+                    status_code=400,
+                    detail="conversation_id is not a valid id.",
+                )
+
+            if not exists:
+                raise HTTPException(status_code=404, detail="Conversation not found.")
+
+            history = await store.get_recent_turns(
                 user_id=user_id,
                 conversation_id=conversation_id,
+                limit=MAX_HISTORY_TURNS,
             )
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail="conversation_id is not a valid id.",
-            )
+        else:
+            conversation_id = await store.create_conversation(user_id=user_id)
+            history = []
 
-        if not exists:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-
-        history = await store.get_recent_turns(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            limit=MAX_HISTORY_TURNS,
-        )
-    else:
-        conversation_id = await store.create_conversation(user_id=user_id)
-        history = []
+    metrics.conversation_id = conversation_id
 
     # The tools' APIs get the same token, so they check the same user.
     headers = (
@@ -331,18 +356,19 @@ async def chat(
         answer = outcome.answer or ""
         status = "answered"
 
-    await store.add_message(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        role="user",
-        content=outcome.query or request.query,
-    )
-    await store.add_message(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        role="assistant",
-        content=answer,
-    )
+    with chat_metrics.step("save_messages"):
+        await store.add_message(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            role="user",
+            content=outcome.query or request.query,
+        )
+        await store.add_message(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            role="assistant",
+            content=answer,
+        )
 
     return ChatResponse(
         conversation_id=conversation_id,

@@ -3,6 +3,9 @@
 # MCP_SERVERS_JSON, then the chat API. Ctrl+C stops them all.
 #
 #   scripts/run_local.sh          start the MCP servers and the chat API
+#   scripts/run_local.sh --llm local|openai
+#                                 choose where the models run, the LLM and
+#                                 tool search; otherwise LLM_PROVIDER in .env
 #   scripts/run_local.sh --sync   also reload the tool catalogue (sync_tools +
 #                                 embed_tools) before the chat API starts
 #
@@ -14,12 +17,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHAT_PORT="${CHAT_PORT:-8100}"
 SYNC=false
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --sync) SYNC=true ;;
-        -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
+        --llm)
+            case "${2:-}" in
+                openai|local) export LLM_PROVIDER="$2"; shift ;;
+                *) echo "--llm needs openai or local" >&2; exit 2 ;;
+            esac ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
+    shift
 done
 
 if [ ! -f "$ROOT/.venv/bin/activate" ]; then
@@ -30,6 +39,8 @@ fi
 source "$ROOT/.venv/bin/activate"
 cd "$ROOT/src"
 export PYTHONUNBUFFERED=1
+# One line per chat request: time and tokens. Summary: see README, "Time and tokens".
+export CHAT_METRICS_FILE="${CHAT_METRICS_FILE:-$ROOT/logs/chat-metrics.jsonl}"
 
 # Stop everything this script started when it exits or on Ctrl+C.
 trap 'trap - INT TERM EXIT; echo; echo "Stopping..."; pkill -TERM -P $$ 2>/dev/null; wait 2>/dev/null' INT TERM EXIT
@@ -93,6 +104,43 @@ if port_open "$CHAT_PORT"; then
     exit 1
 fi
 
+# With the local LLM, check that it is there and load it into memory, so that
+# the first question doesn't wait for that.
+python - <<'EOF'
+import sys
+
+import httpx
+
+from mcp_broker.settings import get_settings
+
+try:
+    llm = get_settings().active_llm
+    embedding = get_settings().active_embedding
+except RuntimeError as exc:
+    sys.exit(str(exc))
+print(f"LLM: {llm.model} ({llm.provider})")
+print(f"Tool search: {embedding.model} ({llm.provider})")
+if llm.provider == "local":
+    try:
+        response = httpx.post(
+            f"{llm.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {llm.api_key}"},
+            json={
+                "model": llm.model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 5,
+            },
+            timeout=llm.timeout_seconds,
+        )
+    except httpx.HTTPError as exc:
+        sys.exit(f"No local LLM server at {llm.base_url} ({exc}). Start Ollama first.")
+    if response.status_code != 200:
+        sys.exit(
+            f"The local LLM server can't run {llm.model}: {response.text[:300]}\n"
+            "See README, 'Local LLM'."
+        )
+EOF
+
 while read -r name port spec; do
     echo "Starting the $name MCP server on port $port"
     run "$name" env OPENAPI_SOURCE_NAME="$name" MCP_PORT="$port" python -m mcp_broker.mcp_server
@@ -103,6 +151,13 @@ if [ "$SYNC" = true ]; then
     echo "Reloading the tool catalogue"
     python -m mcp_broker.sync_tools 2>&1 | awk '{ print "[sync] " $0; fflush() }'
     python -m mcp_broker.embed_tools 2>&1 | awk '{ print "[sync] " $0; fflush() }'
+fi
+
+# Tool search needs the tools embedded with the model in use. Quick when they
+# already are.
+if [ "$SYNC" = false ]; then
+    echo "Checking the tool search index"
+    python -m mcp_broker.embed_tools 2>&1 | awk '/^Embedding model:|^Embeddings generated:|Error|error/ { print "[index] " $0; fflush() }'
 fi
 
 echo "Starting the chat API on port $CHAT_PORT"

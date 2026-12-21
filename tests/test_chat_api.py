@@ -53,6 +53,8 @@ class FakeResources:
         self.engine = engine
         self.tool_count = 2
         self.read_only_tool_count = 2
+        self.llm_provider = "local"
+        self.llm_model = "test-model"
 
 
 def client_with(outcome):
@@ -150,3 +152,9 @@ def test_token_identifies_the_user_and_is_passed_to_tools():
     assert engine.forwarded == {"Fact-Auth-Token": f"Bearer {token}"}
     # Nothing leaks into calls made outside the request.
     assert _forward_headers.get() == {}
+
+
+def test_health_names_the_llm():
+    client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
+    body = client.get("/health").json()
+    assert (body["llm_provider"], body["llm_model"]) == ("local", "test-model")

@@ -9,6 +9,8 @@ from typing import Protocol
 
 import aiohttp
 
+from mcp_broker import chat_metrics
+
 
 # ============================================================
 # COMMON
@@ -489,6 +491,8 @@ class OpenAICompatibleEmbeddingProvider:
                                 "Embedding API response must be "
                                 "a JSON object."
                             )
+
+                        chat_metrics.embedding_usage(response_json)
 
                         data = response_json.get(
                             "data",

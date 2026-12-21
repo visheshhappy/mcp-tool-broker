@@ -20,6 +20,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp_broker import chat_metrics
 from mcp_broker.cli import (
     LLM_SHORTLIST_LIMIT,
     MAX_TOOL_STEPS,
@@ -34,7 +35,6 @@ from mcp_broker.cli import (
     is_read_only_tool,
     normalize_query,
     print_candidates,
-    read_secret,
     resolve_mcp_servers,
     resolve_policy_path,
     resolve_required_from_context,
@@ -129,9 +129,11 @@ class ChatEngine:
         conversation and this method updates it in place.
         """
 
-        input_guard = self.guardrails.validate_input(query)
+        with chat_metrics.step("input_guardrails"):
+            input_guard = self.guardrails.validate_input(query)
 
         if not input_guard.allowed:
+            chat_metrics.guardrail_blocked(input_guard.reason)
             return ChatOutcome(
                 status="input_blocked",
                 answer=input_guard.message,
@@ -170,11 +172,12 @@ class ChatEngine:
             previous_retrieval_query = retrieval_query
             previous_context_size = len(tool_context)
 
-            candidates = await self.retriever.retrieve(
-                query=retrieval_query,
-                user=user,
-                limit=RETRIEVAL_LIMIT,
-            )
+            with chat_metrics.step("search_tools"):
+                candidates = await self.retriever.retrieve(
+                    query=retrieval_query,
+                    user=user,
+                    limit=RETRIEVAL_LIMIT,
+                )
 
             candidates = [
                 candidate
@@ -198,12 +201,13 @@ class ChatEngine:
             # LLM TOOL SELECTION
             # ------------------------------------------------
             try:
-                decision = await self.llm.choose_tool(
-                    query=query,
-                    history=history,
-                    tools=candidate_tools,
-                    tool_context=tool_context,
-                )
+                with chat_metrics.step("choose_tool"):
+                    decision = await self.llm.choose_tool(
+                        query=query,
+                        history=history,
+                        tools=candidate_tools,
+                        tool_context=tool_context,
+                    )
             except Exception as exc:
                 return self._llm_failure(exc, query, tool_calls)
 
@@ -338,11 +342,19 @@ class ChatEngine:
             # ------------------------------------------------
             # MCP EXECUTION
             # ------------------------------------------------
-            raw_result = await safe_call(
-                gateway=self.gateway,
-                tool=selected_tool,
-                arguments=arguments,
-            )
+            with chat_metrics.tool_call(
+                selected_tool.server_name, selected_tool.name
+            ) as measured_call:
+                raw_result = await safe_call(
+                    gateway=self.gateway,
+                    tool=selected_tool,
+                    arguments=arguments,
+                )
+                success = bool(
+                    isinstance(raw_result, dict)
+                    and raw_result.get("success", True)
+                )
+                measured_call["success"] = success
 
             last_tool_reference = selected_tool.registry_id
 
@@ -351,10 +363,7 @@ class ChatEngine:
                     server=selected_tool.server_name,
                     tool=selected_tool.name,
                     arguments=arguments,
-                    success=bool(
-                        isinstance(raw_result, dict)
-                        and raw_result.get("success", True)
-                    ),
+                    success=success,
                 )
             )
 
@@ -366,11 +375,12 @@ class ChatEngine:
             # ------------------------------------------------
             if step < MAX_TOOL_STEPS:
                 try:
-                    needs_more_tools = await self.llm.needs_more_tools(
-                        query=query,
-                        history=history,
-                        tool_context=tool_context,
-                    )
+                    with chat_metrics.step("check_if_done"):
+                        needs_more_tools = await self.llm.needs_more_tools(
+                            query=query,
+                            history=history,
+                            tool_context=tool_context,
+                        )
                 except Exception as exc:
                     self._log(
                         "\nTool continuation check failed:",
@@ -390,23 +400,26 @@ class ChatEngine:
                 )
 
             try:
-                final_answer = await self.llm.answer(
-                    query=query,
-                    history=history,
-                    tool_name=last_tool_reference or "factigent_workflow",
-                    tool_result={"tool_calls": tool_context},
-                    max_output_tokens=self.max_output_tokens,
-                )
+                with chat_metrics.step("write_answer"):
+                    final_answer = await self.llm.answer(
+                        query=query,
+                        history=history,
+                        tool_name=last_tool_reference or "factigent_workflow",
+                        tool_result={"tool_calls": tool_context},
+                        max_output_tokens=self.max_output_tokens,
+                    )
             except Exception as exc:
                 return self._llm_failure(exc, query, tool_calls)
 
         # ----------------------------------------------------
         # OUTPUT GUARDRAILS
         # ----------------------------------------------------
-        output_guard = self.guardrails.validate_output(final_answer)
+        with chat_metrics.step("output_guardrails"):
+            output_guard = self.guardrails.validate_output(final_answer)
         output_blocked = not output_guard.allowed
 
         if output_blocked:
+            chat_metrics.guardrail_blocked(output_guard.reason)
             self._log(
                 "\nOUTPUT GUARDRAIL BLOCKED RESPONSE",
                 "\nReason:",
@@ -460,8 +473,12 @@ class EngineResources:
         engine: ChatEngine,
         tool_count: int,
         read_only_tool_count: int,
+        llm_provider: str,
+        llm_model: str,
     ) -> None:
         self.engine = engine
+        self.llm_provider = llm_provider
+        self.llm_model = llm_model
         self.tool_count = tool_count
         self.read_only_tool_count = read_only_tool_count
 
@@ -504,10 +521,7 @@ async def build_engine(
     required is missing.
     """
 
-    api_key = read_secret(settings.llm_api_key)
-
-    if not api_key:
-        raise RuntimeError("LLM_API_KEY is missing from .env.")
+    connection = settings.active_llm
 
     mcp_servers = resolve_mcp_servers(settings)
 
@@ -542,11 +556,12 @@ async def build_engine(
         raise
 
     llm = OpenAICompatibleChatModel(
-        base_url=settings.llm_base_url,
-        api_key=api_key,
-        model=settings.llm_model,
-        timeout_seconds=60,
+        base_url=connection.base_url,
+        api_key=connection.api_key,
+        model=connection.model,
+        timeout_seconds=connection.timeout_seconds,
         max_retries=3,
+        reasoning_effort=connection.reasoning_effort,
     )
 
     engine = ChatEngine(
@@ -565,4 +580,6 @@ async def build_engine(
         engine=engine,
         tool_count=len(tools),
         read_only_tool_count=len(read_only_tools),
+        llm_provider=connection.provider,
+        llm_model=connection.model,
     )

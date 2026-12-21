@@ -1,0 +1,5 @@
+;; macOS sandbox: network connections only to this machine. See README, "Local LLM".
+(version 1)
+(allow default)
+(deny network-outbound (remote ip))
+(allow network-outbound (remote ip "localhost:*"))

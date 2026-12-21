@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,24 @@ ENV_FILE = PROJECT_ROOT / ".env"
 # Current PostgreSQL schema stores VECTOR(256).
 # Change this only together with an intentional DB vector migration.
 DATABASE_VECTOR_DIMENSIONS = 256
+
+
+@dataclass(frozen=True)
+class LLMConnection:
+    provider: str
+    base_url: str
+    api_key: str = field(repr=False)
+    model: str
+    reasoning_effort: str
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class EmbeddingConnection:
+    mode: str
+    base_url: str
+    api_key: str = field(repr=False)
+    model: str
 
 
 class Settings(BaseSettings):
@@ -122,6 +141,39 @@ class Settings(BaseSettings):
         le=8000,
     )
 
+    # Where the models run: "openai" uses LLM_* and EMBEDDING_*, "local" uses
+    # LOCAL_LLM_* and LOCAL_EMBEDDING_* and never calls the first two.
+    # Both must serve the OpenAI API (Ollama and vLLM do).
+    llm_provider: Literal[
+        "openai",
+        "local",
+    ] = "openai"
+
+    llm_reasoning_effort: str = "low"
+
+    local_llm_base_url: str = (
+        "http://127.0.0.1:11434/v1"
+    )
+
+    # Local servers usually need no key.
+    local_llm_api_key: str = ""
+
+    local_llm_model: str = ""
+
+    # "none" stops the model thinking before every step.
+    local_llm_reasoning_effort: str = "none"
+
+    local_llm_timeout_seconds: float = Field(
+        default=120,
+        gt=0,
+    )
+
+    # Finds the tools that fit a question. Leave the URL empty when the
+    # local LLM's server also serves this model.
+    local_embedding_model: str = ""
+
+    local_embedding_base_url: str = ""
+
     # ========================================================
     # EMBEDDINGS
     # ========================================================
@@ -216,6 +268,8 @@ class Settings(BaseSettings):
         "platform_openapi_url",
         "platform_api_base_url",
         "llm_base_url",
+        "local_llm_base_url",
+        "local_embedding_base_url",
         "embedding_base_url",
         "mcp_server_url",
         mode="before",
@@ -232,6 +286,12 @@ class Settings(BaseSettings):
     @field_validator(
         "llm_api_key",
         "llm_model",
+        "llm_provider",
+        "llm_reasoning_effort",
+        "local_llm_api_key",
+        "local_llm_model",
+        "local_embedding_model",
+        "local_llm_reasoning_effort",
         "embedding_api_key",
         "embedding_model",
         "mcp_server_name",
@@ -291,6 +351,72 @@ class Settings(BaseSettings):
             )
 
         return self
+
+    # ========================================================
+    # ACTIVE LLM
+    # ========================================================
+
+    @property
+    def active_llm(self) -> LLMConnection:
+        """The LLM that LLM_PROVIDER selects. Raises if it isn't set up."""
+
+        if self.llm_provider == "local":
+            if not self.local_llm_model:
+                raise RuntimeError(
+                    "LLM_PROVIDER=local needs LOCAL_LLM_MODEL in .env."
+                )
+
+            return LLMConnection(
+                provider="local",
+                base_url=self.local_llm_base_url,
+                # The client always sends a key; local servers ignore it.
+                api_key=self.local_llm_api_key or "local",
+                model=self.local_llm_model,
+                reasoning_effort=self.local_llm_reasoning_effort,
+                timeout_seconds=self.local_llm_timeout_seconds,
+            )
+
+        if not self.llm_api_key:
+            raise RuntimeError("LLM_API_KEY is missing from .env.")
+
+        return LLMConnection(
+            provider="openai",
+            base_url=self.llm_base_url,
+            api_key=self.llm_api_key,
+            model=self.llm_model,
+            reasoning_effort=self.llm_reasoning_effort,
+            timeout_seconds=60,
+        )
+
+    @property
+    def active_embedding(self) -> EmbeddingConnection:
+        """
+        The embedding model for tool search. It follows LLM_PROVIDER, so that
+        "local" sends nothing to the cloud. Raises if it isn't set up.
+        """
+
+        if self.llm_provider == "local":
+            if not self.local_embedding_model:
+                raise RuntimeError(
+                    "LLM_PROVIDER=local needs LOCAL_EMBEDDING_MODEL in .env."
+                )
+
+            return EmbeddingConnection(
+                mode="openai_compatible",
+                base_url=(
+                    self.local_embedding_base_url
+                    or self.local_llm_base_url
+                ),
+                api_key=self.local_llm_api_key or "local",
+                model=self.local_embedding_model,
+            )
+
+        return EmbeddingConnection(
+            mode=self.embedding_mode,
+            base_url=self.embedding_base_url,
+            api_key=self.embedding_api_key,
+            model=self.embedding_model,
+        )
 
     # ========================================================
     # PARSED CONFIGURATION

@@ -1,0 +1,8 @@
+# The local LLM for the broker, for Ollama:
+#   ollama pull qwen3.5:4b
+#   ollama create factigent-local -f config/local-llm.Modelfile
+#
+# The context size matters. Ollama's default can be 4096 tokens, and it cuts a
+# longer prompt without an error; choosing a tool alone takes about 5000.
+FROM qwen3.5:4b
+PARAMETER num_ctx 32768

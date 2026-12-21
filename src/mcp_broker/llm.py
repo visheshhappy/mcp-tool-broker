@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from mcp_broker import chat_metrics
 from mcp_broker.models import (
     ChatTurn,
     ToolDecision,
@@ -220,6 +221,7 @@ class OpenAICompatibleChatModel:
         model: str,
         timeout_seconds: float = 60,
         max_retries: int = 3,
+        reasoning_effort: str | None = None,
     ) -> None:
 
         api_key = str(api_key or "").strip()
@@ -244,6 +246,13 @@ class OpenAICompatibleChatModel:
                 break
 
         self.model = model
+        # none|minimal|low|medium|high, or empty to omit it (for models
+        # without reasoning). Accepted values depend on the model.
+        self.reasoning_effort = (
+            os.getenv("LLM_REASONING_EFFORT", "low")
+            if reasoning_effort is None
+            else reasoning_effort
+        ).strip()
         self.max_retries = max(1, int(max_retries))
 
         self.client = httpx.AsyncClient(
@@ -674,15 +683,8 @@ NO
             "max_completion_tokens": output_budget,
         }
 
-        # LLM_REASONING_EFFORT: none|minimal|low|medium|high, or empty
-        # to omit it (for models without reasoning). Accepted values
-        # depend on the model.
-        reasoning_effort = os.getenv(
-            "LLM_REASONING_EFFORT", "low"
-        ).strip()
-
-        if reasoning_effort:
-            payload["reasoning_effort"] = reasoning_effort
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         last_error: Exception | None = None
 
@@ -701,6 +703,7 @@ NO
                     "Could not connect to OpenAI Chat Completions API: "
                     f"{exc}"
                 )
+                chat_metrics.llm_attempt_failed()
 
             else:
                 if 200 <= response.status_code < 300:
@@ -720,6 +723,8 @@ NO
                             "OpenAI Chat Completions response must be "
                             "a JSON object."
                         )
+
+                    chat_metrics.llm_usage(self.model, data)
 
                     return data
 
@@ -753,6 +758,7 @@ NO
                 error = RuntimeError(
                     detail
                 )
+                chat_metrics.llm_attempt_failed()
 
                 # Invalid request/auth/permission errors are not transient.
                 if response.status_code in {
