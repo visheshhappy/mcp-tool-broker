@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any, Protocol
 
 import httpx
@@ -671,8 +672,17 @@ NO
                 }
             ],
             "max_completion_tokens": output_budget,
-            "reasoning_effort": "minimal",
         }
+
+        # LLM_REASONING_EFFORT: none|minimal|low|medium|high, or empty
+        # to omit it (for models without reasoning). Accepted values
+        # depend on the model.
+        reasoning_effort = os.getenv(
+            "LLM_REASONING_EFFORT", "low"
+        ).strip()
+
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
 
         last_error: Exception | None = None
 

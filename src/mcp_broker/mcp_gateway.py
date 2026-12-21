@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
-from fastmcp import Client  
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 
 from mcp_broker.models import ToolDescriptor
+
+
+# Headers sent with every tool call made in the current request, for
+# example the user's Factigent token (Fact-Auth-Token). Set per request with
+# forwarding_headers(); the MCP server passes them on to the API it wraps.
+_forward_headers: ContextVar[dict[str, str]] = ContextVar(
+    "mcp_forward_headers",
+    default={},
+)
+
+
+@contextmanager
+def forwarding_headers(headers: dict[str, str]) -> Iterator[None]:
+    reset = _forward_headers.set(dict(headers))
+    try:
+        yield
+    finally:
+        _forward_headers.reset(reset)
 
 
 class MCPGateway:
@@ -438,8 +460,15 @@ class MCPGateway:
                 "MCP tool arguments must be a dictionary."
             )
 
+        headers = _forward_headers.get()
+        target: Any = (
+            StreamableHttpTransport(server_url, headers=headers)
+            if headers
+            else server_url
+        )
+
         async with Client(
-            server_url
+            target
         ) as client:
             result = await client.call_tool(
                 tool_name,
@@ -486,7 +515,12 @@ class MCPGateway:
             default=None,
         )
 
-        if data is not None:
+        # When the API's OpenAPI spec declares a response schema,
+        # FastMCP builds a generated Python object (for example
+        # "Root(...)") instead of plain JSON. Use .data only when it is
+        # plain JSON; otherwise read structured_content, which holds
+        # the same response as plain JSON.
+        if data is not None and self._is_plain_json(data):
             return self._to_python(
                 data
             )
@@ -541,6 +575,22 @@ class MCPGateway:
     # ========================================================
     # RESULT NORMALIZATION
     # ========================================================
+
+    @classmethod
+    def _is_plain_json(
+        cls,
+        value: Any,
+    ) -> bool:
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return True
+        if isinstance(value, dict):
+            return all(
+                isinstance(k, str) and cls._is_plain_json(v)
+                for k, v in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return all(cls._is_plain_json(v) for v in value)
+        return False
 
     @classmethod
     def _to_python(

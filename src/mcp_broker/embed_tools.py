@@ -395,7 +395,12 @@ async def main() -> None:
                 ).strip()
                 for row in rows
             ]
-            
+
+            # ------------------------------------------------
+            # 5. EMBED ALL TEXTS
+            # ------------------------------------------------
+
+            vectors = await provider.embed(texts)
 
             # ------------------------------------------------
             # 6. VALIDATE ALL VECTORS BEFORE WRITING ANYTHING

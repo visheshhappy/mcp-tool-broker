@@ -102,3 +102,27 @@ def test_secret_is_blocked(
     )
 
     assert result.allowed is False
+
+
+def test_output_keeps_line_breaks(
+    guardrails,
+):
+    answer = "Machines:\n\n- MACH-01\n- MACH-02\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+
+    result = guardrails.validate_output(
+        f"{answer}\n"
+    )
+
+    assert result.allowed is True
+    assert result.safe_text == answer
+
+
+def test_output_checks_see_text_split_over_lines(
+    guardrails,
+):
+    result = guardrails.validate_output(
+        "Here it is:\nsystem\nprompt: be helpful"
+    )
+
+    assert result.allowed is False
+    assert result.reason == "prompt_leakage"

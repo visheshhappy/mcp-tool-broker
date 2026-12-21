@@ -23,6 +23,14 @@
       "required_roles": [],
       "keywords": [],
       "enabled": true
+    },
+    "brain": {
+      "domain": "process_parameters",
+      "operation": "read",
+      "required_scopes": [],
+      "required_roles": [],
+      "keywords": ["parameter", "temperature", "pressure", "speed", "trend", "value", "machine"],
+      "enabled": true
     }
   },
   "tools": {

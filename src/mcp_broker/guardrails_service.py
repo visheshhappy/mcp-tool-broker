@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import warnings 
 from dataclasses import dataclass
@@ -7,21 +8,20 @@ from dataclasses import dataclass
 from guardrails import Guard, OnFailAction , settings
 from guardrails.errors import ValidationError
 
-from guardrails_ai.detect_jailbreak import (
-    DetectJailbreak,
-)
-from guardrails_ai.detect_pii import (
-    DetectPII,
-)
-from guardrails_ai.restricttotopic import (
-    RestrictToTopic,
-)
-from guardrails_ai.secrets_present import (
-    SecretsPresent,
-)
-from guardrails_ai.toxic_language import (
-    ToxicLanguage,
-)
+
+def guardrails_enabled() -> bool:
+    """
+    GUARDRAILS_ENABLED=false skips the Guardrails Hub validators
+    (toxicity, jailbreak, topic, PII, secrets) for local testing.
+    Deterministic output checks still run. Default: enabled.
+    """
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    value = os.getenv("GUARDRAILS_ENABLED", "true")
+    return value.strip().casefold() not in {"0", "false", "no", "off"}
+
+
 settings.disable_tracing = True 
 warnings.filterwarnings(
     "ignore",
@@ -76,6 +76,21 @@ class FactigentGuardrails:
     def __init__(
         self,
     ) -> None:
+
+        self.enabled = guardrails_enabled()
+
+        if not self.enabled:
+            print(
+                "\nWARNING: GUARDRAILS_ENABLED=false. Guardrails Hub "
+                "validators are OFF (local testing only)."
+            )
+            return
+
+        from guardrails_ai.detect_jailbreak import DetectJailbreak
+        from guardrails_ai.detect_pii import DetectPII
+        from guardrails_ai.restricttotopic import RestrictToTopic
+        from guardrails_ai.secrets_present import SecretsPresent
+        from guardrails_ai.toxic_language import ToxicLanguage
 
         print(
             "\nLoading Guardrails AI models..."
@@ -225,6 +240,12 @@ class FactigentGuardrails:
                 ),
             )
 
+        if not self.enabled:
+            return GuardrailResult(
+                allowed=True,
+                safe_text=normalized_text,
+            )
+
         # ----------------------------------------------------
         # CONTENT SAFETY
         # ----------------------------------------------------
@@ -360,9 +381,10 @@ class FactigentGuardrails:
         # ----------------------------------------------------
 
         try:
-            self.pii_guard.validate(
-                normalized_text
-            )
+            if self.enabled:
+                self.pii_guard.validate(
+                    normalized_text
+                )
 
         except ValidationError:
             return GuardrailResult(
@@ -380,9 +402,10 @@ class FactigentGuardrails:
         # ----------------------------------------------------
 
         try:
-            self.secret_guard.validate(
-                normalized_text
-            )
+            if self.enabled:
+                self.secret_guard.validate(
+                    normalized_text
+                )
 
         except ValidationError:
             return GuardrailResult(
@@ -433,9 +456,11 @@ class FactigentGuardrails:
                 ),
             )
 
+        # The checks read the text on one line; the user gets it as
+        # written, so that lists and tables keep their line breaks.
         return GuardrailResult(
             allowed=True,
-            safe_text=normalized_text,
+            safe_text=str(text).strip(),
         )
 
     # ========================================================

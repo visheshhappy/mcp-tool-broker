@@ -1,0 +1,23 @@
+# Runtime dependencies for the broker. pyproject.toml lists only some of them;
+# this file is what the code actually imports.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pydantic>=2.10,<3
+pydantic-settings>=2.8,<3
+python-dotenv>=1.0
+httpx>=0.28,<1
+aiohttp>=3.9
+jsonschema>=4.23,<5
+mcp[cli]>=1.9
+fastmcp>=2.10
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
+pgvector>=0.3
+numpy>=1.26
+langdetect>=1.0.9
+psutil>=5.9
+guardrails-ai>=0.6
+
+# Tests
+pytest>=8
+pytest-asyncio>=0.25

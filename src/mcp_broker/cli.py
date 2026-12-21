@@ -2840,66 +2840,26 @@ def add_to_history(
 
 # ============================================================
 
-async def main(
-
-) -> None:
+async def main() -> None:
+    # Imported here: chat_engine imports helpers from this module.
+    from mcp_broker.chat_engine import build_engine
 
     settings = get_settings()
-
-
-
     db = Database()
-
     db_opened = False
-
-
-
-    llm: (
-
-        OpenAICompatibleChatModel
-
-        | None
-
-    ) = None
-
-    retriever: (
-        PgHybridToolRetriever
-        | None
-    ) = None
-
-    gateway: MCPGateway | None = None
-    guardrails: FactigentGuardrails | None = None
-
-
+    resources = None
 
     try:
-
         # ----------------------------------------------------
-
         # 1. DATABASE
-
         # ----------------------------------------------------
-
-
-
         await db.open()
-
         db_opened = True
-
-
-
-        print(
-
-            "PostgreSQL/pgvector connected."
-
-        )
-
-
+        print("PostgreSQL/pgvector connected.")
 
         # ----------------------------------------------------
-        # 1A. USER CONTEXT
+        # 2. USER AND CONVERSATION
         # ----------------------------------------------------
-
         user_id = input("Enter user id: ").strip()
 
         if not user_id:
@@ -2910,10 +2870,6 @@ async def main(
             roles={"admin"},
         )
 
-        # ----------------------------------------------------
-        # 1B. PERSISTENT CONVERSATION
-        # ----------------------------------------------------
-
         conversation_store = ConversationStore(db)
         await conversation_store.ensure_schema()
 
@@ -2923,1074 +2879,98 @@ async def main(
         )
 
         # ----------------------------------------------------
-
-        # 2. LLM
-
+        # 3. TOOLS, RETRIEVER, LLM AND GUARDRAILS
         # ----------------------------------------------------
+        print("\nConfigured MCP servers:")
 
+        for server_name, server_url in resolve_mcp_servers(settings).items():
+            print(f"  {server_name}: {server_url}")
 
-
-        api_key = read_secret(
-
-            settings.llm_api_key
-
-        )
-
-
-
-        if not api_key:
-
-            raise RuntimeError(
-
-                "LLM_API_KEY is missing from .env."
-
-            )
-
-
-
-        # ----------------------------------------------------
-
-        # 3. ALL CONFIGURED MCP SERVERS
-
-        # ----------------------------------------------------
-
-
-
-        mcp_servers = resolve_mcp_servers(
-
-            settings
-
-        )
-
-
-
-        gateway = MCPGateway(
-
-            servers=mcp_servers
-
-        )
-
-
-
-        registry = ToolRegistry(
-
-            gateway=gateway,
-
-            policy_path=(
-
-                resolve_policy_path(
-
-                    settings
-
-                )
-
-            ),
-
-        )
-
-
-
-        print(
-
-            "\nConfigured MCP servers:"
-
-        )
-
-
-
-        for (
-
-            server_name,
-
-            server_url,
-
-        ) in mcp_servers.items():
-
-            print(
-
-                f"  {server_name}: "
-
-                f"{server_url}"
-
-            )
-
-
-
-        # ----------------------------------------------------
-
-        # 4. DISCOVER LIVE MCP TOOLS
-
-        # ----------------------------------------------------
-
-
-
-        tools = (
-
-            await registry.refresh()
-
-        )
-
-
-
-        if not tools:
-
-            print(
-
-                "No MCP tools were discovered."
-
-            )
-
-            return
-
-
-
-        print(
-
-            f"\nLoaded {len(tools)} MCP tools."
-
-        )
-
-
-
-        if DEBUG_RETRIEVER:
-
-            print(
-
-                "\n========== LIVE MCP CATALOG =========="
-
-            )
-
-
-
-            for tool in sorted(
-
-                tools,
-
-                key=lambda item: (
-
-                    item.server_name,
-
-                    item.name,
-
-                ),
-
-            ):
-
-                print(
-
-                    f"{tool.server_name}/"
-
-                    f"{tool.name}"
-
-                )
-
-
-
-        read_only_tools = [
-
-            tool
-
-            for tool in tools
-
-            if is_read_only_tool(
-
-                tool
-
-            )
-
-        ]
-
-
-
-        if not read_only_tools:
-
-            print(
-
-                "No read-only MCP tools are available."
-
-            )
-
-            return
-
-
-
-        print("Read-only tools available:",
-              len( read_only_tools),)
-
-        # ---------------------------------------------------
-        # 5. RETRIEVER
-        # ----------------------------------------------------
-        retriever = await build_retriever(db,read_only_tools,)
-        print("\nPGVector hybrid retriever ready.")
-        trusted_request_context = (
-            TrustedRequestContext.from_environment()
-        )
-        if trusted_request_context.configured_header_names:
-            print("Trusted API request context loaded:",", ".join(trusted_request_context.configured_header_names),)
-        else:
-            print(
-                "Trusted API request context: not configured "
-                "(only required for tools that need user role/scope headers).")
-        llm = (
-            OpenAICompatibleChatModel(
-                base_url=(
-                    settings.llm_base_url
-
-                ),
-                api_key=api_key,
-                model=(
-                    settings.llm_model
-
-                ),
-
-                timeout_seconds=60,max_retries=3,
-
-            )
-
-        )
-
-        conversation_context: dict[str,list[Any],] = {}
-        print("LLM implementation:",type(llm).__name__,)
-        print(
-            "LLM model:",settings.llm_model,
-
-        )
-        # ----------------------------------------------------
-        # 8. GUARDRAILS AI - LOAD ONCE
-        # ----------------------------------------------------
-        print(
-            "\nInitializing Guardrails AI..."
-        )
-
+        print("\nInitializing Guardrails AI...")
         guardrails = FactigentGuardrails()
+        print("Guardrails AI initialized.")
 
-        print(
-            "Guardrails AI initialized."
+        resources = await build_engine(
+            settings=settings,
+            db=db,
+            guardrails=guardrails,
+            debug=DEBUG_RETRIEVER,
         )
+        engine = resources.engine
 
+        print(f"\nLoaded {resources.tool_count} MCP tools.")
+        print("Read-only tools available:", resources.read_only_tool_count)
+        print("LLM model:", settings.llm_model)
 
+        conversation_context: dict[str, list[Any]] = {}
 
         # ----------------------------------------------------
-
-        # 9. CHAT LOOP
-
+        # 4. CHAT LOOP
         # ----------------------------------------------------
-
         while True:
-
-            raw_query = input(
-
-                "\nAsk a question, or type exit: "
-
-            ).strip()
-
-
+            raw_query = input("\nAsk a question, or type exit: ").strip()
 
             if not raw_query:
-
                 continue
 
-
-
-            if raw_query.casefold() in {
-
-                "exit",
-
-                "quit",
-
-                "stop",
-
-            }:
-
-                print(
-
-                    "CLI stopped."
-
-                )
-
+            if raw_query.casefold() in {"exit", "quit", "stop"}:
+                print("CLI stopped.")
                 break
 
-
-
-            # =================================================
-            # INPUT GUARDRAILS
-            # =================================================
-
-            input_guard = guardrails.validate_input(
-                raw_query
+            outcome = await engine.answer(
+                query=raw_query,
+                user=user,
+                history=history,
+                conversation_context=conversation_context,
             )
 
-            if not input_guard.allowed:
-                print(
-                    "\nAssistant:",
-                    input_guard.message,
-                )
+            if outcome.status == "input_blocked":
+                print("\nAssistant:", outcome.answer)
                 continue
-
-            query = normalize_query(
-                input_guard.safe_text
-                or raw_query
-            )
 
             await conversation_store.add_message(
                 user_id=user.user_id,
                 conversation_id=conversation_id,
                 role="user",
-                content=query,
+                content=outcome.query or raw_query,
             )
 
-
-
-            tool_context: list[
-
-                dict[str, Any]
-
-            ] = []
-
-
-
-            executed_signatures: set[
-
-                str
-
-            ] = set()
-
-
-
-            final_answer: (
-
-                str
-
-                | None
-
-            ) = None
-
-
-
-            last_tool_reference: (
-
-                str
-
-                | None
-
-            ) = None
-
-
-
-            llm_auth_failed = False
-
-            # Prevent repeated retrieval of the same request when no
-            # successful MCP result changed the workflow context.
-            previous_retrieval_query: str | None = None
-            previous_context_size = 0
-
-            # =================================================
-            # MULTI-STEP TOOL WORKFLOW
-            # =================================================
-            for step in range(1, MAX_TOOL_STEPS + 1,):
-                retrieval_query = (
-                    build_retrieval_query(
-                        original_query=query,
-                        tool_context=(
-                            tool_context),)
-                )
-                if (
-                    step > 1
-                    and retrieval_query == previous_retrieval_query
-                    and len(tool_context) == previous_context_size
-                ):
-                    print(
-                        "\nNo new MCP context was produced; "
-                        "stopping repeated retrieval."
-                    )
-                    break
-                previous_retrieval_query = retrieval_query
-                previous_context_size = len(tool_context)
-                candidates = (
-
-                    await retriever.retrieve(
-
-                        query=(
-
-                            retrieval_query
-
-                        ),
-
-                        user=user,
-
-                        limit=(
-
-                            RETRIEVAL_LIMIT
-
-                        ),
-
-                    )
-
-                )
-
-
-
-                candidates = [
-
-                    candidate
-
-                    for candidate
-
-                    in candidates
-
-                    if is_read_only_tool(
-
-                        candidate.tool
-
-                    )
-
-                ][
-
-                    :LLM_SHORTLIST_LIMIT
-
-                ]
-
-
-
-                if not candidates:
-
-                    if tool_context:
-
-                        break
-
-
-
-                    print(
-
-                        "\nNo relevant authorized "
-
-                        "read-only tool was found."
-
-                    )
-
-                    break
-
-
-
-                print_candidates(
-
-                    candidates,
-
-                    step,
-
-                )
-
-
-
-                candidate_tools = [
-
-                    candidate.tool
-
-                    for candidate
-
-                    in candidates
-
-                ]
-
-
-
-
-                # LLM TOOL SELECTION
-
-                # --------------------------------------------
-
-
-
-                try:
-
-                    decision = (
-
-                        await llm.choose_tool(
-
-                            query=query,
-
-                            history=history,
-
-                            tools=(
-
-                                candidate_tools
-
-                            ),
-
-                            tool_context=(
-
-                                tool_context
-
-                            ),
-
-                        )
-
-                    )
-
-
-
-                except Exception as exc:
-
-                    if is_invalid_api_key_error(
-
-                        exc
-
-                    ):
-
-                        print_llm_auth_error()
-
-                        llm_auth_failed = True
-
-                        break
-
-
-
-                    print(
-
-                        "\nLLM tool selection failed:"
-
-                    )
-
-                    print(
-
-                        f"{type(exc).__name__}: "
-
-                        f"{exc}"
-
-                    )
-
-                    break
-
-
-
-                if not decision.tool_name:
-                    if tool_context:
-                        break
-
-                    final_answer = (
-                        "I can only answer questions supported by "
-                        "the available Factigent APIs and "
-                        "machine/business data."
-                    )
-                    break
-
-
-
-                candidate_map = (
-
-                    build_candidate_map(
-
-                        candidate_tools
-
-                    )
-
-                )
-
-
-
-                selected_tool = (
-
-                    candidate_map.get(
-
-                        decision.tool_name
-
-                    )
-
-                )
-
-
-
-                if selected_tool is None:
-
-                    # Do NOT start a new retrieval step when no MCP call
-                    # has happened. That would retrieve the same shortlist
-                    # again and waste all MAX_TOOL_STEPS.
-                    print(
-                        "\nLLM selected a tool reference that could not "
-                        "be resolved against the authorized shortlist:"
-                    )
-                    print(
-                        decision.tool_name
-                    )
-
-                    final_answer = (
-                        "I could not safely resolve the selected API tool "
-                        "from the authorized shortlist."
-                    )
-                    break
-
-
-
-                # --------------------------------------------
-
-                # SCHEMA-DRIVEN ARGUMENT HANDLING
-
-                # --------------------------------------------
-
-                (
-
-                    trusted_arguments,
-
-                    injected_request_fields,
-
-                ) = trusted_request_context.apply_to_tool(
-
-                    selected_tool,
-
-                    decision.arguments
-
-                    or {},
-
-                )
-
-                arguments, _ = (
-
-                    validate_arguments(
-
-                        selected_tool,
-
-                        trusted_arguments,
-
-                    )
-
-                )
-
-
-
-                arguments = (
-
-                    apply_required_schema_defaults(
-
-                        selected_tool,
-
-                        arguments,
-
-                    )
-
-                )
-
-
-
-                arguments = (
-
-                    canonicalize_schema_values(
-
-                        selected_tool,
-
-                        arguments,
-
-                    )
-
-                )
-
-
-
-                (
-
-                    arguments,
-
-                    missing_fields,
-
-                    auto_resolved_fields,
-
-                ) = (
-
-                    resolve_required_from_context(
-
-                        selected_tool,
-
-                        arguments,
-
-                        conversation_context,
-
-                    )
-
-                )
-
-
-
-                print(
-
-                    "\n========== LLM TOOL DECISION =========="
-
-                )
-
-
-
-                print(
-
-                    "Step:",
-
-                    step,
-
-                )
-
-
-
-                print(
-
-                    "Server:",
-
-                    selected_tool.server_name,
-
-                )
-                print("Tool:",selected_tool.name,)
-                if injected_request_fields:
-                    print(
-                        "Trusted request fields injected:",
-                        ", ".join(
-                            injected_request_fields
-                        ),
-                    )
-                if auto_resolved_fields:
-                    print(
-                        "Auto-resolved required context:",
-
-                        ", ".join(
-
-                            auto_resolved_fields
-
-                        ),
-
-                    )
-
-
-
-                print(
-
-                    "Arguments:",
-
-                    json.dumps(
-
-                        arguments,
-
-                        indent=2,
-
-                        ensure_ascii=False,
-
-                        default=str,
-
-                    ),
-
-                )
-
-                # --------------------------------------------
-                # MISSING REQUIRED CONTEXT
-                # --------------------------------------------
-
-                if missing_fields:
-
-                    tool_context.append(
-
-                        {
-
-                            "success":
-
-                                False,
-
-                            "stage":
-
-                                "argument_validation",
-
-                            "server":
-
-                                selected_tool.server_name,
-
-                            "tool":
-                                selected_tool.name,
-                            "arguments":
-                                arguments,
-                            "missing_required_fields":
-                                missing_fields,
-                            "message":
-                                (
-                                    "The selected API genuinely requires "
-                                    "additional identifiers. Choose an "
-                                    "authorized read-only context/discovery/"
-                                    "listing tool that can resolve them. "
-                                    "Do not invent optional hierarchy fields."
-                                ),
-                        }
-                    )
-                    print(
-                        "\nRequired context not known yet:",
-                        ", ".join(
-                            missing_fields
-                        ),
-                    )
-                    continue
-                # --------------------------------------------
-                # DUPLICATE CALL GUARD
-                # --------------------------------------------
-                signature = (
-                    tool_call_signature(
-                        selected_tool.server_name,
-                        selected_tool.name,
-                        arguments,
-                    )
-                )
-                if (
-                    signature
-                    in executed_signatures
-                ):
-                    tool_context.append(
-                        {
-                            "success":
-                                False,
-                            "stage":
-                                "duplicate_call_guard",
-                            "server":
-                                selected_tool.server_name,
-                            "tool":
-                                selected_tool.name,
-                            "arguments":
-                                arguments,
-                            "message":
-                                (
-                                    "The exact same MCP call was already "
-                                    "executed in this request. Choose another "
-                                    "tool or finish."
-                                ),
-                        }
-                    )
-                    print(
-                        "\nDuplicate MCP tool call blocked."
-                    )
-                    continue
-                executed_signatures.add(
-                    signature
-                )
-                # --------------------------------------------
-                # MCP EXECUTION
-                # --------------------------------------------
-                raw_result = await safe_call(
-                    gateway=gateway,
-                    tool=selected_tool,
-                    arguments=arguments,
-                )
-                last_tool_reference = (
-                    selected_tool.registry_id
-                )
-                update_validated_context(
-                    conversation_context,
-                    raw_result,
-                )
-                tool_context.append(
-                    compact_value(
-                        raw_result
-                    )
-                )
-                # --------------------------------------------
-                # CONTINUATION CHECK
-                # --------------------------------------------
-                if step < MAX_TOOL_STEPS:
-                    try:
-                        needs_more_tools = (
-                            await llm.needs_more_tools(
-                                query=query,
-                                history=history,
-                                tool_context=(
-                                    tool_context
-                                ),
-                            )
-                        )
-                    except Exception as exc:
-                        print(
-                            "\nTool continuation check failed:"
-                        )
-                        print(
-                            f"{type(exc).__name__}: "
-                            f"{exc}"
-                        )
-                        break
-                    if not needs_more_tools:
-                        break
-            if llm_auth_failed:
+            if outcome.status == "llm_auth_error":
+                print_llm_auth_error()
                 break
-           
-            if final_answer is None:
 
-                if not tool_context:
-                    print(
+            if outcome.status == "llm_error":
+                print("\nLLM call failed:")
+                print(outcome.error)
+                continue
 
-                        "\nNo final answer could be generated."
-
-                    )
-                    continue
-                try:
-                    final_answer = (
-                        await llm.answer(
-                            query=query,
-                            history=history,
-                            tool_name=(
-                                last_tool_reference
-                                or "factigent_workflow"
-                            ),
-
-                            tool_result={
-
-                                "tool_calls":
-
-                                    tool_context
-
-                            },
-
-                            max_output_tokens=(
-                                int(
-                                    getattr(
-                                        settings,
-                                        "llm_max_output_tokens",
-                                        2000,
-                                    )
-                                    or 2000
-                                )
-                            ),
-                        )
-                    )
-                except Exception as exc:
-
-                    if is_invalid_api_key_error(
-                       exc
-                    ):
-                        print_llm_auth_error()
-
-                        break
-                    print(
-
-                        "\nLLM final answer failed:"
-
-                    )
-                    print(
-
-                        f"{type(exc).__name__}: "
-
-                        f"{exc}"
-
-                    )
-                    continue
-            # =================================================
-            # OUTPUT GUARDRAILS
-            # =================================================
-
-            output_guard = guardrails.validate_output(
-                final_answer
-            )
-
-            if output_guard.allowed:
-                final_answer = (
-                    output_guard.safe_text
-                    or final_answer
-                )
-            else:
-                print(
-                    "\nOUTPUT GUARDRAIL BLOCKED RESPONSE"
-                )
-                print(
-                    "Reason:",
-                    output_guard.reason,
-                )
-                final_answer = (
-                    output_guard.message
-                )
+            if outcome.status == "no_answer":
+                print("\nNo final answer could be generated.")
+                continue
 
             await conversation_store.add_message(
                 user_id=user.user_id,
                 conversation_id=conversation_id,
                 role="assistant",
-                content=final_answer,
+                content=outcome.answer,
             )
-            print(
 
-                "\n========== FINAL ANSWER =========="
+            print("\n========== FINAL ANSWER ==========")
+            print(outcome.answer)
 
-            )
-            print(
-
-                final_answer
-
-            )
             add_to_history(
-
                 history=history,
-
-                user_query=(
-
-                    raw_query
-
-                ),
-
-                assistant_answer=(
-
-                    final_answer
-
-                ),
-
+                user_query=raw_query,
+                assistant_answer=outcome.answer,
             )
+
     finally:
-
-        if retriever is not None:
-            closed_ids: set[int] = set()
-
-            for close_target in (
-                retriever,
-                getattr(retriever, "pg_retriever", None),
-                getattr(retriever, "vector_retriever", None),
-            ):
-                if (
-                    close_target is None
-                    or id(close_target) in closed_ids
-                ):
-                    continue
-
-                close_method = getattr(
-                    close_target,
-                    "close",
-                    None,
-                )
-
-                if close_method is None:
-                    continue
-
-                closed_ids.add(
-                    id(close_target)
-                )
-
-                result = close_method()
-
-                if hasattr(
-                    result,
-                    "__await__",
-                ):
-                    await result
-
-        if gateway is not None:
-            close_method = getattr(
-                gateway,
-                "close",
-                None,
-            )
-
-            if close_method is not None:
-                result = close_method()
-
-                if hasattr(
-                    result,
-                    "__await__",
-                ):
-                    await result
-
-        if llm is not None:
-
-            await llm.close()
+        if resources is not None:
+            await resources.close()
 
         if db_opened:
-
             await db.close()
 
+
 if __name__ == "__main__":
-
-    run_async(
-
-        main()
-
-    )
+    run_async(main())
