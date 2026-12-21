@@ -456,9 +456,11 @@ class FactigentGuardrails:
                 ),
             )
 
+        # The checks read the text on one line; the user gets it as
+        # written, so that lists and tables keep their line breaks.
         return GuardrailResult(
             allowed=True,
-            safe_text=normalized_text,
+            safe_text=str(text).strip(),
         )
 
     # ========================================================
