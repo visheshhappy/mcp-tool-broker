@@ -2900,7 +2900,7 @@ async def main() -> None:
 
         print(f"\nLoaded {resources.tool_count} MCP tools.")
         print("Read-only tools available:", resources.read_only_tool_count)
-        print("LLM model:", settings.llm_model)
+        print("LLM:", settings.active_llm.model, f"({settings.active_llm.provider})")
 
         conversation_context: dict[str, list[Any]] = {}
 

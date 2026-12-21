@@ -15,7 +15,6 @@ from mcp_broker.settings import get_settings
 
 
 DEFAULT_EMBEDDING_DIMENSIONS = 256
-DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_EMBEDDING_MODE = "openai_compatible"
 
 
@@ -123,10 +122,11 @@ def _build_default_embedding_provider(
     """
 
     settings = get_settings()
+    connection = settings.active_embedding
 
     mode = _setting_text(
-        settings,
-        "embedding_mode",
+        connection,
+        "mode",
         default=DEFAULT_EMBEDDING_MODE,
     ).casefold().replace(
         "-",
@@ -163,28 +163,16 @@ def _build_default_embedding_provider(
         "openai_compatible",
         "semantic",
     }:
-        base_url = _setting_text(
-            settings,
-            "embedding_base_url",
-            "llm_base_url",
-        )
+        base_url = connection.base_url
 
-        api_key = _setting_text(
-            settings,
-            "embedding_api_key",
-            "llm_api_key",
-        )
+        api_key = connection.api_key
 
-        model_name = _setting_text(
-            settings,
-            "embedding_model",
-            default=DEFAULT_EMBEDDING_MODEL,
-        )
+        model_name = connection.model
 
         if not base_url:
             raise RuntimeError(
                 "Embedding base URL is missing. "
-                "Set EMBEDDING_BASE_URL or LLM_BASE_URL."
+                "Set EMBEDDING_BASE_URL."
             )
 
         if not api_key:

@@ -199,6 +199,84 @@ running with `BRAIN_AUTH_ENABLED=false`.
 | What is the health of Capsule_Filling? | `getMachineParameterHealth` |
 | Is Capsule_Filling getting healthier or worse this week? | `getMachineHealthHistory` |
 
+## Local LLM
+
+The broker can use OpenAI or models on your own machine. Both sets of settings stay in `.env`;
+`LLM_PROVIDER` picks one when the chat API, the CLI or `embed_tools` starts:
+
+| `LLM_PROVIDER` | Choosing tools and writing answers | Tool search |
+|---|---|---|
+| `openai` (default) | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` | `EMBEDDING_*` |
+| `local` | `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_LLM_REASONING_EFFORT` | `LOCAL_EMBEDDING_MODEL` |
+
+With `local` the broker sends nothing to OpenAI and needs no OpenAI key. A missing local setting
+or server is an error; it never falls back to OpenAI. Optional: `LOCAL_LLM_API_KEY`,
+`LOCAL_LLM_TIMEOUT_SECONDS`, and `LOCAL_EMBEDDING_BASE_URL` when another server serves the
+embedding model.
+
+One-time setup with [Ollama](https://ollama.com) (about 5 GB):
+
+```bash
+ollama pull qwen3.5:4b
+ollama create factigent-local -f config/local-llm.Modelfile
+ollama pull qwen3-embedding:0.6b
+```
+
+Then choose for one run, without editing `.env`:
+
+```bash
+scripts/run_local.sh --llm local
+scripts/run_local.sh --llm openai
+```
+
+`GET /health` and the metrics line name the LLM in use. Any server with the OpenAI API works,
+such as vLLM.
+
+- **Set the context size.** Ollama may default to 4096 tokens and cut longer prompts without an
+  error; `config/local-llm.Modelfile` sets 32768.
+- **The tool search index holds one model at a time.** `run_local.sh` rebuilds it when the model
+  changed, which takes a few seconds. If you start the chat API yourself, run
+  `python -m mcp_broker.embed_tools` with the same `LLM_PROVIDER` first. Two chat APIs with
+  different providers can't share a database.
+- **An embedding model must return 256 dimensions**, the size of the database column.
+- **Guardrails:** the Guardrails Hub validators (`GUARDRAILS_ENABLED=true`) are not part of this
+  switch and still need the internet to install.
+
+To prove it on macOS, start the chat API with every connection outside this machine blocked:
+
+```bash
+cd src
+sandbox-exec -f ../config/local-only.sb uvicorn mcp_broker.api:app --port 8100
+```
+
+The MCP servers stay outside the sandbox because they call the Factigent APIs.
+
+## Time and tokens
+
+Every `/v1/chat` request that passes sign-in ends as one JSON line in the chat API's output,
+prefixed `[chat]` under `scripts/run_local.sh`. That script also appends it to
+`logs/chat-metrics.jsonl`; with plain `uvicorn`, set `CHAT_METRICS_FILE` to get a file. The line
+has:
+
+- **`total_ms` and `steps`:** time in total and per step: `load_conversation`,
+  `input_guardrails`, `search_tools`, `choose_tool`, `call_tool`, `check_if_done`,
+  `write_answer`, `output_guardrails`, `save_messages`. A step that runs more than once is added
+  up, with its number of `calls`. `other_ms` is time outside every step.
+- **`tools`:** each API tool called, with its time and success.
+- **`llm`:** calls and tokens as reported by the model. `cached_input_tokens` and
+  `reasoning_tokens` are parts of the input and output counts. `failed_attempts` counts calls
+  that failed and were tried again.
+- **`status` and `guardrail_reason`:** how it ended. `http_502` is a failed LLM call.
+
+It never holds the question, the answer, tool arguments, the user or a token. Use
+`conversation_id` to find the stored messages.
+
+Average, p50, p95 and maximum over the logged requests (from `src`):
+
+```bash
+python -m mcp_broker.chat_metrics
+```
+
 ## Checking what happened
 
 ```bash
