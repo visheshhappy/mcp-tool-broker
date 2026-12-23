@@ -17,6 +17,7 @@ BOTH = {
     "llm_reasoning_effort": "low",
     "local_llm_base_url": "http://local.test/v1/",
     "local_llm_model": "local-model",
+    "local_llm_context_tokens": 0,
     "local_llm_api_key": "",
     "local_llm_reasoning_effort": "none",
     "embedding_api_key": "",
@@ -55,6 +56,8 @@ def test_local_never_gets_the_cloud_key():
     )
     assert llm.api_key != "cloud-key"
     assert llm.reasoning_effort == "none"
+    assert llm.temperature == 0
+    assert settings().active_llm.temperature is None
     embedding = chosen.active_embedding
     assert (embedding.base_url, embedding.model) == (
         "http://local.test/v1",
@@ -118,3 +121,12 @@ def test_reasoning_effort_is_sent_or_left_out(effort):
     )
     asyncio.run(llm._generate_text("hi", 200))
     assert sent[0].get("reasoning_effort") == (effort or None)
+
+
+def test_the_ollama_copy_is_named_after_the_model_and_context():
+    chosen = settings(
+        llm_provider="local",
+        local_llm_model="qwen3.5:4b",
+        local_llm_context_tokens=32768,
+    )
+    assert chosen.active_llm.model == "factigent-qwen3.5-4b-ctx32768"

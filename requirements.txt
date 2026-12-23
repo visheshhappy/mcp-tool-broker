@@ -15,8 +15,9 @@ psycopg-pool>=3.2
 pgvector>=0.3
 numpy>=1.26
 langdetect>=1.0.9
-psutil>=5.9
-guardrails-ai>=0.6
+detect-secrets>=1.5,<2
+# Only for the optional hub_* guardrail checks (README, "Guardrails"):
+# guardrails-ai>=0.6
 
 # Tests
 pytest>=8

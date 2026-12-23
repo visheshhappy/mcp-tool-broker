@@ -36,7 +36,7 @@ from mcp_broker.auth import (
 from mcp_broker.chat_engine import EngineResources, build_engine
 from mcp_broker.conversation_store import ConversationStore
 from mcp_broker.db import Database
-from mcp_broker.guardrails_service import FactigentGuardrails
+from mcp_broker.guardrails import Guardrails
 from mcp_broker.mcp_gateway import forwarding_headers
 from mcp_broker.models import UserContext
 from mcp_broker.settings import get_settings
@@ -131,6 +131,9 @@ async def lifespan(app: FastAPI):
     else:
         state.verifier = TokenVerifier.from_environment()
 
+    # Before anything is opened: a wrong check name must stop the start.
+    guardrails = Guardrails(settings)
+
     state.db = Database()
     await state.db.open()
     state.resources = None  # type: ignore[assignment]
@@ -142,7 +145,7 @@ async def lifespan(app: FastAPI):
         state.resources = await build_engine(
             settings=settings,
             db=state.db,
-            guardrails=FactigentGuardrails(),
+            guardrails=guardrails,
             debug=_debug_enabled(),
         )
         state.contexts = OrderedDict()
@@ -152,6 +155,7 @@ async def lifespan(app: FastAPI):
             f"{state.resources.read_only_tool_count} read-only. "
             f"LLM: {state.resources.llm_model} ({state.resources.llm_provider})."
         )
+        print(f"Guardrails: {guardrails.describe()}")
 
         yield
     finally:

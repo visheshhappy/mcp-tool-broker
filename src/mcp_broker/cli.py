@@ -16,28 +16,9 @@ from mcp_broker.request_context import TrustedRequestContext
 from mcp_broker.registry import ToolRegistry
 from mcp_broker.retrieval import PgHybridToolRetriever
 from mcp_broker.settings import get_settings
-from mcp_broker.guardrails_service import FactigentGuardrails
+from mcp_broker.guardrails import Guardrails
 import logging
-import os
-import psutil
 
-def print_memory(label: str) -> None:
-    process = psutil.Process(os.getpid())
-    ram_mb = process.memory_info().rss / (1024 * 1024)
-
-    print(
-        f"{label}: {ram_mb:.2f} MB RAM"
-    )
-    
-print_memory(
-"Before guardrails"
-)
-
-guardrails = FactigentGuardrails()
-
-print_memory(
-    "After guardrails"
-)
 logging.getLogger(
     "opentelemetry.exporter.otlp.proto.http.trace_exporter"
 ).setLevel(
@@ -2886,9 +2867,8 @@ async def main() -> None:
         for server_name, server_url in resolve_mcp_servers(settings).items():
             print(f"  {server_name}: {server_url}")
 
-        print("\nInitializing Guardrails AI...")
-        guardrails = FactigentGuardrails()
-        print("Guardrails AI initialized.")
+        guardrails = Guardrails(settings)
+        print("\nGuardrails:", guardrails.describe())
 
         resources = await build_engine(
             settings=settings,

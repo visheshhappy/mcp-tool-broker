@@ -10,7 +10,7 @@ import pytest
 
 from mcp_broker import chat_engine, chat_metrics
 from mcp_broker.chat_engine import ChatEngine, ChatOutcome
-from mcp_broker.guardrails_service import GuardrailResult
+from mcp_broker.guardrails import GuardrailResult
 from mcp_broker.llm import OpenAICompatibleChatModel
 from mcp_broker.models import ToolDescriptor, UserContext
 from test_chat_api import ask, client_with
@@ -79,6 +79,7 @@ def engine_with(llm, monkeypatch, *, blocked=False):
         llm=llm,
         guardrails=SimpleNamespace(
             validate_input=lambda _: result,
+            clean_tool_result=lambda result: result,
             validate_output=lambda text: GuardrailResult(allowed=True, safe_text=text),
         ),
         trusted_request_context=SimpleNamespace(
@@ -115,6 +116,7 @@ def test_every_step_is_timed_and_tokens_are_added_up(lines, monkeypatch):
         "search_tools",
         "choose_tool",
         "call_tool",
+        "tool_result_guardrails",
         "check_if_done",
         "write_answer",
         "output_guardrails",

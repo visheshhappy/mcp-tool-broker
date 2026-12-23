@@ -6,6 +6,9 @@
 #   scripts/run_local.sh --llm local|openai
 #                                 choose where the models run, the LLM and
 #                                 tool search; otherwise LLM_PROVIDER in .env
+#   scripts/run_local.sh --llm local --model NAME
+#                                 try another local LLM; otherwise
+#                                 LOCAL_LLM_MODEL in .env. Downloads it if needed
 #   scripts/run_local.sh --sync   also reload the tool catalogue (sync_tools +
 #                                 embed_tools) before the chat API starts
 #
@@ -25,7 +28,10 @@ while [ $# -gt 0 ]; do
                 openai|local) export LLM_PROVIDER="$2"; shift ;;
                 *) echo "--llm needs openai or local" >&2; exit 2 ;;
             esac ;;
-        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --model)
+            [ -n "${2:-}" ] || { echo "--model needs a model name" >&2; exit 2; }
+            export LOCAL_LLM_MODEL="$2"; shift ;;
+        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
     shift
@@ -104,48 +110,30 @@ if port_open "$CHAT_PORT"; then
     exit 1
 fi
 
-# With the local LLM, check that it is there and load it into memory, so that
-# the first question doesn't wait for that.
-python - <<'EOF'
-import sys
-
-import httpx
-
-from mcp_broker.settings import get_settings
-
-try:
-    llm = get_settings().active_llm
-    embedding = get_settings().active_embedding
-except RuntimeError as exc:
-    sys.exit(str(exc))
-print(f"LLM: {llm.model} ({llm.provider})")
-print(f"Tool search: {embedding.model} ({llm.provider})")
-if llm.provider == "local":
-    try:
-        response = httpx.post(
-            f"{llm.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {llm.api_key}"},
-            json={
-                "model": llm.model,
-                "messages": [{"role": "user", "content": "Reply with OK."}],
-                "max_tokens": 5,
-            },
-            timeout=llm.timeout_seconds,
-        )
-    except httpx.HTTPError as exc:
-        sys.exit(f"No local LLM server at {llm.base_url} ({exc}). Start Ollama first.")
-    if response.status_code != 200:
-        sys.exit(
-            f"The local LLM server can't run {llm.model}: {response.text[:300]}\n"
-            "See README, 'Local LLM'."
-        )
-EOF
+# With --llm local: download the models if they are missing, and load the LLM.
+python -m mcp_broker.local_models
 
 while read -r name port spec; do
     echo "Starting the $name MCP server on port $port"
     run "$name" env OPENAPI_SOURCE_NAME="$name" MCP_PORT="$port" python -m mcp_broker.mcp_server
     wait_for_port "$name MCP server" "$port" "$!"
 done <<<"$SOURCES"
+
+# Without any tools, every question would fail.
+if [ "$SYNC" = false ] && [ "$(python - <<'EOF'
+import os
+
+import psycopg
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.getcwd()), ".env"))
+with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10) as conn:
+    print(conn.execute("SELECT COUNT(*) FROM mcp_tools").fetchone()[0])
+EOF
+)" = 0 ]; then
+    echo "The tool catalogue is empty, so it is loaded now."
+    SYNC=true
+fi
 
 if [ "$SYNC" = true ]; then
     echo "Reloading the tool catalogue"

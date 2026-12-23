@@ -1,8 +1,8 @@
 # mcp-tool-broker
 
-Answers plant questions by calling predefined Factigent APIs. Guardrails → find candidate
-APIs in the catalogue → LLM picks an API and fills parameters → schema validation → call the
-API through an MCP server → answer.
+Answers plant questions by calling predefined Factigent APIs. Check the question (guardrails) →
+find candidate APIs in the catalogue → LLM picks an API and fills parameters → schema validation →
+call the API through an MCP server → check its data → LLM answers → check the answer.
 
 Only GET operations are exposed as tools by default (`OPENAPI_ALLOWED_METHODS`), so the LLM
 can read data but never train, delete or start jobs.
@@ -14,7 +14,9 @@ tool sync, the tool embeddings, and the broker itself (CLI or HTTP API).
 
 ### 1. One-time setup
 
-Needs Python 3.11+ and Docker.
+Needs Python 3.11+, Docker, and the [Factigent Brain
+API](https://github.com/visheshhappy/factigent-brain-api) (its README says how to start it).
+After pulling new code, run the `pip install` line again.
 
 ```bash
 python3 -m venv .venv
@@ -22,20 +24,23 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Guardrails uses validators from the Guardrails Hub, which needs a free token from
-https://hub.guardrailsai.com/keys:
-
-```bash
-guardrails configure
-guardrails hub install hub://guardrails/detect_jailbreak hub://guardrails/detect_pii \
-  hub://guardrails/restricttotopic hub://guardrails/secrets_present hub://guardrails/toxic_language
-```
-
-Create `.env` from the example and set `LLM_API_KEY`:
+Create `.env` from the example:
 
 ```bash
 cp .env.example .env
 ```
+
+Then fill in these. The rest works as it is:
+
+| Setting | What to put there |
+|---|---|
+| `DATABASE_URL` | Replace `<db-password>` with `POSTGRES_PASSWORD` from `docker-compose.yml` |
+| `LLM_API_KEY` | Your OpenAI key. Leave it empty to use only a [local LLM](#local-llm) |
+| `OPENAPI_SOURCES_JSON` | Replace `<predictive-maintenance-host>:<port>`, twice. Ask the team lead for them |
+| `FACTIGENT_JWT_PUBLIC_KEY_PATH` | Full path to `api-gateway/factigent-gateway/src/main/resources/public_key.der` in the `factigent` repo. It is a public key, not a secret |
+
+`.env` is git-ignored. This repo is public, so keep keys, passwords and server addresses in `.env`
+only.
 
 ### 2. Broker store
 
@@ -54,10 +59,12 @@ free. Start the APIs and the pgvector store yourself first. Each output line is 
 the process name. The manual steps below do the same thing one process per terminal.
 
 ```bash
-scripts/run_local.sh            # MCP servers + chat API
-scripts/run_local.sh --sync     # also reload the tool catalogue (after an API changes)
+scripts/run_local.sh            # MCP servers + chat API; loads the tool catalogue the first time
+scripts/run_local.sh --sync     # after an API changes: also reload the tool catalogue
 ```
 
+Add `--llm local` to use a [local LLM](#local-llm). On Windows, run it in WSL or follow the manual
+steps below.
 
 `.env` lists two sources. `OPENAPI_SOURCES_JSON` says where each API's spec lives, and
 `MCP_SERVERS_JSON` says which port its MCP server listens on:
@@ -104,8 +111,8 @@ python -m mcp_broker.embed_tools
 ### 5. Ask questions
 
 The CLI and the chat API run the same flow (`src/mcp_broker/chat_engine.py`): input
-guardrails, tool retrieval, the LLM picks and calls tools over MCP, the LLM answers, output
-guardrails.
+guardrails, tool retrieval, the LLM picks and calls tools over MCP, guardrails on their results,
+the LLM answers, output guardrails.
 
 Interactive CLI:
 
@@ -160,6 +167,10 @@ running with `BRAIN_AUTH_ENABLED=false`.
 
 ## Troubleshooting
 
+- **`Can't read the predictive_maintenance API spec`** from `run_local.sh`: the host in
+  `OPENAPI_SOURCES_JSON` is still a placeholder, or you can't reach that server.
+- **`No tool embeddings exist for the configured embedding model`:** the tool search index was
+  built with another model. Run `scripts/run_local.sh --sync`, or step 4.
 - **`RuntimeError: Client failed to connect: All connection attempts failed`** in `sync_tools`,
   the CLI or the chat API: one of the MCP servers in `MCP_SERVERS_JSON` isn't running. The
   "Configured MCP servers" lines show the URLs; start the missing one (step 3). Check with
@@ -211,36 +222,43 @@ The broker can use OpenAI or models on your own machine. Both sets of settings s
 
 With `local` the broker sends nothing to OpenAI and needs no OpenAI key. A missing local setting
 or server is an error; it never falls back to OpenAI. Optional: `LOCAL_LLM_API_KEY`,
-`LOCAL_LLM_TIMEOUT_SECONDS`, and `LOCAL_EMBEDDING_BASE_URL` when another server serves the
-embedding model.
+`LOCAL_LLM_TIMEOUT_SECONDS`, `LOCAL_LLM_TEMPERATURE` (0, the steadiest), and
+`LOCAL_EMBEDDING_BASE_URL` when another server serves the embedding model.
 
-One-time setup with [Ollama](https://ollama.com) (about 5 GB):
+Install [Ollama](https://ollama.com) and name the models in `.env`. `LOCAL_LLM_MODEL` takes any
+Ollama model name; no name is fixed in the code:
 
 ```bash
-ollama pull qwen3.5:4b
-ollama create factigent-local -f config/local-llm.Modelfile
-ollama pull qwen3-embedding:0.6b
+LOCAL_LLM_MODEL=qwen3.5:4b
+LOCAL_EMBEDDING_MODEL=qwen3-embedding:0.6b
 ```
+
+`scripts/run_local.sh --llm local` uses the models if they are there and downloads them if not
+(about 5 GB for these two). To do only that, run `python -m mcp_broker.local_models` from `src`
+with `LLM_PROVIDER=local`. On a server without internet, copy Ollama's model folder there first.
 
 Then choose for one run, without editing `.env`:
 
 ```bash
 scripts/run_local.sh --llm local
 scripts/run_local.sh --llm openai
+scripts/run_local.sh --llm local --model llama3.2   # try another local LLM
 ```
 
 `GET /health` and the metrics line name the LLM in use. Any server with the OpenAI API works,
 such as vLLM.
 
-- **Set the context size.** Ollama may default to 4096 tokens and cut longer prompts without an
-  error; `config/local-llm.Modelfile` sets 32768.
+- **Context size.** Ollama may default to 4096 tokens and cut longer prompts without an error. So
+  the broker makes a copy of the model with `LOCAL_LLM_CONTEXT_TOKENS` (32768), named like
+  `factigent-qwen3.5-4b-ctx32768`. It shares the model's files and takes no extra disk space. For
+  other servers, set the context size there and use `LOCAL_LLM_CONTEXT_TOKENS=0`.
+- **Test a new model before relying on it.** Small models differ a lot in how well they choose
+  tools.
 - **The tool search index holds one model at a time.** `run_local.sh` rebuilds it when the model
   changed, which takes a few seconds. If you start the chat API yourself, run
   `python -m mcp_broker.embed_tools` with the same `LLM_PROVIDER` first. Two chat APIs with
   different providers can't share a database.
 - **An embedding model must return 256 dimensions**, the size of the database column.
-- **Guardrails:** the Guardrails Hub validators (`GUARDRAILS_ENABLED=true`) are not part of this
-  switch and still need the internet to install.
 
 To prove it on macOS, start the chat API with every connection outside this machine blocked:
 
@@ -251,6 +269,51 @@ sandbox-exec -f ../config/local-only.sb uvicorn mcp_broker.api:app --port 8100
 
 The MCP servers stay outside the sandbox because they call the Factigent APIs.
 
+## Guardrails
+
+Small checks run at three points. They are fixed rules: offline, no model, about a millisecond per
+question. `.env` chooses them:
+
+| Setting | Runs on | Default checks |
+|---|---|---|
+| `GUARDRAILS_INPUT` | the question, before the LLM sees it or it is saved | `too_long`, `secrets`, `personal_data`, `prompt_injection` |
+| `GUARDRAILS_TOOL_RESULT` | every text in an API result, before the LLM sees it | `secrets`, `prompt_injection` |
+| `GUARDRAILS_OUTPUT` | the answer, before the user sees it or it is saved | `secrets`, `internal_addresses`, `prompt_leak` |
+
+- A bad question is refused with a reason. In results and answers, the bad part is masked; an
+  answer that quotes our instructions is refused.
+- `name:log` only records what a check finds, for trying it out. `GUARDRAILS_ENABLED=false` turns
+  everything off. An unknown name stops the start, and a check that crashes refuses the text.
+- The metrics line has `guardrail_reason` and `guardrail_findings`, never the text itself.
+- `secrets` uses the key formats from [detect-secrets](https://github.com/Yelp/detect-secrets).
+- `personal_data` can also run on results and answers. It is off there by default, because it
+  would hide the contact details in user lists that the user may see.
+- `prompt_injection` knows common English wordings, not every trick. The real limits are in the
+  code: read-only tools, called with the user's own login.
+
+**Add a check:** add a file to `src/mcp_broker/guardrails/checks/` and name it in `.env`.
+
+```python
+@register
+class NoShouting(Check):
+    name = "no_shouting"
+    stages = frozenset({"input"})
+
+    def run(self, text, stage):
+        return Finding(message="Quietly, please.") if text.isupper() else None
+```
+
+**Optional model-based checks** from [Guardrails AI](https://www.guardrailsai.com):
+`hub_toxic_language`, `hub_jailbreak` and `hub_topic`. They need internet and a free token to
+install, and add time to every question:
+
+```bash
+pip install "guardrails-ai>=0.6"
+guardrails configure
+guardrails hub install hub://guardrails/toxic_language hub://guardrails/detect_jailbreak \
+  hub://guardrails/restricttotopic
+```
+
 ## Time and tokens
 
 Every `/v1/chat` request that passes sign-in ends as one JSON line in the chat API's output,
@@ -259,14 +322,15 @@ prefixed `[chat]` under `scripts/run_local.sh`. That script also appends it to
 has:
 
 - **`total_ms` and `steps`:** time in total and per step: `load_conversation`,
-  `input_guardrails`, `search_tools`, `choose_tool`, `call_tool`, `check_if_done`,
-  `write_answer`, `output_guardrails`, `save_messages`. A step that runs more than once is added
-  up, with its number of `calls`. `other_ms` is time outside every step.
+  `input_guardrails`, `search_tools`, `choose_tool`, `call_tool`, `tool_result_guardrails`,
+  `check_if_done`, `write_answer`, `output_guardrails`, `save_messages`. A step that runs more
+  than once is added up, with its number of `calls`. `other_ms` is time outside every step.
 - **`tools`:** each API tool called, with its time and success.
 - **`llm`:** calls and tokens as reported by the model. `cached_input_tokens` and
   `reasoning_tokens` are parts of the input and output counts. `failed_attempts` counts calls
   that failed and were tried again.
-- **`status` and `guardrail_reason`:** how it ended. `http_502` is a failed LLM call.
+- **`status`, `guardrail_reason` and `guardrail_findings`:** how it ended, and what the
+  guardrails refused or masked. `http_502` is a failed LLM call.
 
 It never holds the question, the answer, tool arguments, the user or a token. Use
 `conversation_id` to find the stored messages.
@@ -286,4 +350,10 @@ docker exec -it factigent_pgvector psql -U factigent_app -d factigent_chatbot
 ```sql
 SELECT server_name, COUNT(*), COUNT(embedding) FROM mcp_tools GROUP BY 1;
 SELECT role, LEFT(content, 120), created_at FROM conversation_messages ORDER BY id DESC LIMIT 10;
+```
+
+## Tests
+
+```bash
+PYTHONPATH=src:tests python -m pytest tests
 ```
