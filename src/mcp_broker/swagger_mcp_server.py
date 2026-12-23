@@ -21,12 +21,12 @@ from mcp.server import Server, ServerRequestContext
 
 OPENAPI_URL = os.getenv(
     "OPENAPI_URL",
-    "http://151.185.44.114:30020/openapi.json",
+    "",
 )
 
 API_BASE_URL = os.getenv(
     "API_BASE_URL",
-    "http://151.185.44.114:30020",
+    "",
 ).rstrip("/")
 
 API_BEARER_TOKEN = os.getenv(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -26,6 +27,7 @@ class LLMConnection:
     model: str
     reasoning_effort: str
     timeout_seconds: float
+    temperature: float | None = None
 
 
 @dataclass(frozen=True)
@@ -48,39 +50,15 @@ class Settings(BaseSettings):
     # FACTIGENT / OPENAPI SOURCES
     # ========================================================
 
-    # Existing predictive-maintenance backend.
-    openapi_url: str = (
-        "http://13.203.193.234:30020/openapi.json"
-    )
-    factigent_api_base_url: str = (
-        "http://13.203.193.234:30020"
-    )
+    # Server addresses belong in .env, never here: this repo is public.
+    openapi_url: str = ""
+    factigent_api_base_url: str = ""
+    platform_openapi_url: str = ""
+    platform_api_base_url: str = ""
 
-    # Additional Factigent platform backend.
-    # The OpenAPI loader/MCP server can use these to expose Context,
-    # Tags, Reports, and future operations discovered from its spec.
-    platform_openapi_url: str = (
-        "http://151.185.44.114:30100/openapi.json"
-    )
-    platform_api_base_url: str = (
-        "http://151.185.44.114:30100"
-    )
-
-    # Optional generic multi-source configuration for future API sources.
-    # Keeping API endpoints in configuration means new operations within a
-    # configured OpenAPI spec do not require chatbot retrieval/LLM code edits.
-    openapi_sources_json: str = (
-        "{"
-        "\"predictive_maintenance\":{"
-        "\"openapi_url\":\"http://13.203.193.234:30020/openapi.json\","
-        "\"api_base_url\":\"http://13.203.193.234:30020\""
-        "},"
-        "\"factigent_platform\":{"
-        "\"openapi_url\":\"http://151.185.44.114:30100/openapi.json\","
-        "\"api_base_url\":\"http://151.185.44.114:30100\""
-        "}"
-        "}"
-    )
+    # Where each API's spec and base URL are, by source name. Keeping this in
+    # configuration means that new operations in a spec need no code changes.
+    openapi_sources_json: str = "{}"
 
     # ========================================================
     # APPLICATION
@@ -160,8 +138,23 @@ class Settings(BaseSettings):
 
     local_llm_model: str = ""
 
+    # Tokens the model can read at once; choosing a tool alone takes about
+    # 5000. Only Ollama takes it from here. Set 0 for other servers.
+    local_llm_context_tokens: int = Field(
+        default=32_768,
+        ge=0,
+    )
+
     # "none" stops the model thinking before every step.
     local_llm_reasoning_effort: str = "none"
+
+    # 0 picks the most likely answer each time. Higher values vary it, and a
+    # small model then sometimes misses the right tool.
+    local_llm_temperature: float = Field(
+        default=0,
+        ge=0,
+        le=2,
+    )
 
     local_llm_timeout_seconds: float = Field(
         default=120,
@@ -247,6 +240,25 @@ class Settings(BaseSettings):
         default=2000,
         ge=64,
         le=8000,
+    )
+
+    # ========================================================
+    # GUARDRAILS
+    # ========================================================
+
+    guardrails_enabled: bool = True
+
+    # Names of the checks to run, in order (guardrails/checks/). "name:log"
+    # only records what the check finds.
+    guardrails_input: str = "too_long,secrets,personal_data,prompt_injection"
+
+    guardrails_tool_result: str = "secrets,prompt_injection"
+
+    guardrails_output: str = "secrets,internal_addresses,prompt_leak"
+
+    guardrails_max_question_chars: int = Field(
+        default=2000,
+        ge=100,
     )
 
     admin_token: str = "change-me"
@@ -357,6 +369,16 @@ class Settings(BaseSettings):
     # ========================================================
 
     @property
+    def local_llm_served_model(self) -> str:
+        """The copy with our context size that local_models.py creates."""
+
+        if not self.local_llm_context_tokens:
+            return self.local_llm_model
+
+        name = re.sub(r"[^a-z0-9.]+", "-", self.local_llm_model.lower())
+        return f"factigent-{name}-ctx{self.local_llm_context_tokens}"
+
+    @property
     def active_llm(self) -> LLMConnection:
         """The LLM that LLM_PROVIDER selects. Raises if it isn't set up."""
 
@@ -371,8 +393,9 @@ class Settings(BaseSettings):
                 base_url=self.local_llm_base_url,
                 # The client always sends a key; local servers ignore it.
                 api_key=self.local_llm_api_key or "local",
-                model=self.local_llm_model,
+                model=self.local_llm_served_model,
                 reasoning_effort=self.local_llm_reasoning_effort,
+                temperature=self.local_llm_temperature,
                 timeout_seconds=self.local_llm_timeout_seconds,
             )
 

@@ -7,7 +7,8 @@ The steps are the ones the CLI has always run:
 1. input guardrails
 2. up to MAX_TOOL_STEPS rounds of: retrieve a shortlist of authorized
    read-only tools, let the LLM pick one, validate and complete its
-   arguments, call it over MCP, ask the LLM whether more tools are needed
+   arguments, call it over MCP, clean its result with the tool-result
+   guardrails, ask the LLM whether more tools are needed
 3. the LLM writes the answer from all tool results
 4. output guardrails
 
@@ -44,7 +45,7 @@ from mcp_broker.cli import (
     validate_arguments,
 )
 from mcp_broker.db import Database
-from mcp_broker.guardrails_service import FactigentGuardrails
+from mcp_broker.guardrails import Guardrails
 from mcp_broker.llm import OpenAICompatibleChatModel
 from mcp_broker.mcp_gateway import MCPGateway
 from mcp_broker.models import ChatTurn, UserContext
@@ -97,7 +98,7 @@ class ChatEngine:
         retriever: Any,
         gateway: MCPGateway,
         llm: OpenAICompatibleChatModel,
-        guardrails: FactigentGuardrails,
+        guardrails: Guardrails,
         trusted_request_context: TrustedRequestContext,
         max_output_tokens: int = 2000,
         debug: bool = False,
@@ -356,6 +357,9 @@ class ChatEngine:
                 )
                 measured_call["success"] = success
 
+            with chat_metrics.step("tool_result_guardrails"):
+                raw_result = self.guardrails.clean_tool_result(raw_result)
+
             last_tool_reference = selected_tool.registry_id
 
             tool_calls.append(
@@ -512,7 +516,7 @@ async def build_engine(
     *,
     settings: Any,
     db: Database,
-    guardrails: FactigentGuardrails,
+    guardrails: Guardrails,
     debug: bool = False,
 ) -> EngineResources:
     """
@@ -562,6 +566,7 @@ async def build_engine(
         timeout_seconds=connection.timeout_seconds,
         max_retries=3,
         reasoning_effort=connection.reasoning_effort,
+        temperature=connection.temperature,
     )
 
     engine = ChatEngine(

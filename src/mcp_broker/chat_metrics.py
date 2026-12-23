@@ -48,6 +48,8 @@ class ChatMetrics:
     conversation_id: str | None = None
     model: str | None = None
     guardrail_reason: str | None = None
+    # What the checks found, e.g. "output:secrets:mask". Never the text.
+    guardrail_findings: dict[str, int] = field(default_factory=dict)
     steps: dict[str, StepMetrics] = field(default_factory=dict)
     tools: list[dict[str, Any]] = field(default_factory=list)
     llm_calls: int = 0
@@ -86,6 +88,7 @@ class ChatMetrics:
             "conversation_id": self.conversation_id,
             "status": self.status,
             "guardrail_reason": self.guardrail_reason,
+            "guardrail_findings": self.guardrail_findings,
             "total_ms": _ms(total),
             "steps": steps,
             "other_ms": _ms(max(0.0, total - measured)),
@@ -171,6 +174,14 @@ def guardrail_blocked(reason: str | None) -> None:
     metrics = _current.get()
     if metrics is not None:
         metrics.guardrail_reason = reason
+
+
+def guardrail_finding(stage: str, check: str, action: str) -> None:
+    """Count what a check found. The action is block, mask or log."""
+    metrics = _current.get()
+    if metrics is not None:
+        key = f"{stage}:{check}:{action}"
+        metrics.guardrail_findings[key] = metrics.guardrail_findings.get(key, 0) + 1
 
 
 def llm_usage(model: str, response: dict[str, Any]) -> None:
