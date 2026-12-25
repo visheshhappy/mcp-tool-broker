@@ -17,7 +17,6 @@ Storing messages and keeping conversation history are left to the caller.
 
 from __future__ import annotations
 
-import asyncio
 import difflib
 import json
 import re
@@ -55,8 +54,8 @@ from mcp_broker.models import ChatTurn, UserContext
 from mcp_broker.registry import ToolRegistry
 from mcp_broker.request_context import TrustedRequestContext
 
-# Earlier questions that help find the tools for a follow-up such as "Capsule_Filling".
-FOLLOW_UP_QUESTIONS = 2
+# A rewritten follow-up longer than this is not a question any more.
+MAX_QUESTION_CHARS = 1000
 
 NO_SUPPORTED_TOOL_ANSWER = (
     "I can only answer questions supported by the available Factigent "
@@ -119,6 +118,8 @@ class ToolCallRecord:
 @dataclass
 class ChatOutcome:
     """
+    query is the user's own message, for storing it.
+
     status:
       answered        answer holds the reply
       input_blocked   the input guardrails refused the question; answer
@@ -160,40 +161,37 @@ class ChatEngine:
         if self.debug:
             print(*parts)
 
-    async def _find_tools(
+    async def _complete_question(
         self,
         query: str,
-        user: UserContext,
         history: list[ChatTurn],
-    ) -> list[Any]:
+    ) -> str:
         """
-        The shortlist of read-only tools for a question. A follow-up can make
-        sense only with the questions before it, so those are searched for as
-        well. The question on its own always gets its full shortlist, which
-        keeps a change of subject working.
+        A follow-up such as "Capsule_Filling" as a complete question. The tool
+        search sees only this text, so it has to say what the user wants. When
+        the rewrite fails, the user's own words are used.
         """
 
-        earlier = [turn.content for turn in history if turn.role == "user"]
-        searches = [query]
-        if earlier:
-            searches.append("\n".join([*earlier[-FOLLOW_UP_QUESTIONS:], query]))
+        if not history:
+            return query
 
-        results = await asyncio.gather(
-            *(
-                self.retriever.retrieve(
-                    query=search, user=user, limit=RETRIEVAL_LIMIT
+        try:
+            with chat_metrics.step("complete_question"):
+                question = await self.llm.complete_question(
+                    query=query, history=history
                 )
-                for search in searches
-            )
-        )
+        except Exception as exc:
+            self._log("\nCould not complete the question:", type(exc).__name__)
+            return query
 
-        found: dict[tuple[str, str], Any] = {}
-        for candidates in results:
-            usable = [c for c in candidates if is_read_only_tool(c.tool)]
-            for candidate in usable[:LLM_SHORTLIST_LIMIT]:
-                key = (candidate.tool.server_name, candidate.tool.name)
-                found.setdefault(key, candidate)
-        return list(found.values())
+        if not question or len(question) > max(MAX_QUESTION_CHARS, len(query)):
+            return query
+        # It can combine several messages that were each harmless.
+        if not self.guardrails.validate_input(question).allowed:
+            return query
+
+        self._log("\nComplete question:", question)
+        return question
 
     async def answer(
         self,
@@ -220,7 +218,8 @@ class ChatEngine:
                 answer=input_guard.message,
             )
 
-        query = normalize_query(input_guard.safe_text or query)
+        asked = normalize_query(input_guard.safe_text or query)
+        query = await self._complete_question(asked, history)
 
         tool_context: list[dict[str, Any]] = []
         tool_calls: list[ToolCallRecord] = []
@@ -254,9 +253,17 @@ class ChatEngine:
             previous_context_size = len(tool_context)
 
             with chat_metrics.step("search_tools"):
-                candidates = await self._find_tools(
-                    retrieval_query, user, history
+                candidates = await self.retriever.retrieve(
+                    query=retrieval_query,
+                    user=user,
+                    limit=RETRIEVAL_LIMIT,
                 )
+
+            candidates = [
+                candidate
+                for candidate in candidates
+                if is_read_only_tool(candidate.tool)
+            ][:LLM_SHORTLIST_LIMIT]
 
             if not candidates:
                 if not tool_context:
@@ -282,7 +289,7 @@ class ChatEngine:
                         tool_context=tool_context,
                     )
             except Exception as exc:
-                return self._llm_failure(exc, query, tool_calls)
+                return self._llm_failure(exc, asked, tool_calls)
 
             if not decision.tool_name:
                 if not tool_context:
@@ -328,7 +335,7 @@ class ChatEngine:
                 arguments,
                 "\n".join(
                     [
-                        query,
+                        asked,
                         *(turn.content for turn in history),
                         json.dumps(
                             [tool_context, conversation_context],
@@ -498,7 +505,7 @@ class ChatEngine:
             if not tool_context:
                 return ChatOutcome(
                     status="no_answer",
-                    query=query,
+                    query=asked,
                     tool_calls=tool_calls,
                 )
 
@@ -512,7 +519,7 @@ class ChatEngine:
                         max_output_tokens=self.max_output_tokens,
                     )
             except Exception as exc:
-                return self._llm_failure(exc, query, tool_calls)
+                return self._llm_failure(exc, asked, tool_calls)
 
         # ----------------------------------------------------
         # OUTPUT GUARDRAILS
@@ -535,7 +542,7 @@ class ChatEngine:
         return ChatOutcome(
             status="answered",
             answer=final_answer,
-            query=query,
+            query=asked,
             tool_calls=tool_calls,
             output_blocked=output_blocked,
         )
