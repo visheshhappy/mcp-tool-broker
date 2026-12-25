@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
 from mcp_broker import embed_tools, pg_retriever
 from mcp_broker.llm import OpenAICompatibleChatModel
+from mcp_broker.models import ToolDescriptor
 from mcp_broker.settings import Settings
 
 BOTH = {
@@ -130,3 +132,18 @@ def test_the_ollama_copy_is_named_after_the_model_and_context():
         local_llm_context_tokens=32768,
     )
     assert chosen.active_llm.model == "factigent-qwen3.5-4b-ctx32768"
+
+
+def test_tool_choice_is_told_the_current_time():
+    llm = OpenAICompatibleChatModel("http://x/v1", "k", "m")
+    prompts = []
+
+    async def reply(prompt, max_output_tokens):
+        prompts.append(prompt)
+        return '{"tool_name": "trend", "arguments": {}, "direct_answer": null}'
+
+    llm._generate_text = reply
+    tool = ToolDescriptor(server_name="brain", name="trend")
+    decision = asyncio.run(llm.choose_tool("the last 12 hours?", [], [tool]))
+    assert decision.tool_name == "trend"
+    assert datetime.now(UTC).strftime("%Y-%m-%dT%H:") in prompts[0]

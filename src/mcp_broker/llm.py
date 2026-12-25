@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import httpx
@@ -389,6 +390,9 @@ NO
             FACTIGENT_SYSTEM_PROMPT
             + "\n\n"
             + TOOL_SELECTION_PROMPT
+            # Without it the model refuses "the last 12 hours" or guesses the start.
+            + "\n\nCURRENT TIME (UTC), for working out relative time ranges:\n"
+            + datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             + "\n\nUSER QUESTION:\n"
             + str(query)
             + "\n\nCONVERSATION HISTORY:\n"
@@ -405,7 +409,8 @@ NO
 
         raw_text = await self._generate_text(
             prompt=prompt,
-            max_output_tokens=700,
+            # Reasoning counts too. With 700, a hard choice used it all and returned nothing.
+            max_output_tokens=2000,
         )
 
         try:
