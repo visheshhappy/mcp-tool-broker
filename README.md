@@ -7,6 +7,40 @@ call the API through an MCP server → check its data → LLM answers → check 
 Only GET operations are exposed as tools by default (`OPENAPI_ALLOWED_METHODS`), so the LLM
 can read data but never train, delete or start jobs.
 
+## Run with Docker
+
+One command starts everything: the broker store, the Brain API, both MCP servers, the tool catalogue
+and the chat API. To run the pieces yourself instead, see [Run locally](#run-locally).
+
+1. Clone [factigent-brain-api](https://github.com/visheshhappy/factigent-brain-api) next to this repo,
+   or set `BRAIN_API_DIR` in `.env` to its folder.
+2. Create `.env` as in [One-time setup](#1-one-time-setup). Fill in `CLICKHOUSE_URL` too, and
+   `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` if your ClickHouse needs them.
+3. Stop any copies you started by hand. They use the same ports (8090, 8100).
+4. Start it:
+
+```bash
+docker compose up --build
+```
+
+It is ready when `docker compose ps` shows `chat-api` as healthy. The chat API is on
+<http://127.0.0.1:8100> and the Brain API on <http://127.0.0.1:8090>; `CHAT_PORT` and `BRAIN_PORT`
+change that. The first build downloads base images and packages, and takes a few minutes.
+
+- **Without a login**, on your own machine only: put `AUTH_DISABLED=true` and
+  `BRAIN_AUTH_ENABLED=false` in `.env`. The CLI needs this:
+
+  ```bash
+  docker compose exec chat-api python -m mcp_broker.cli
+  ```
+
+- **After an API or the code changes**, run `docker compose up --build` again. It reloads the tools.
+- **Local LLM:** `LLM_PROVIDER=local docker compose up` uses Ollama on your machine. For another
+  server, set `DOCKER_LOCAL_LLM_BASE_URL`. `LOCAL_LLM_BASE_URL` is not used in Docker.
+- **An API on your own machine** is at `host.docker.internal`, not `127.0.0.1`, in the addresses you
+  put in `.env`.
+- **Stop it** with `docker compose down`. Stored conversations are kept; adding `-v` deletes them.
+
 ## Run locally
 
 Five pieces: the broker store (Postgres + pgvector), one MCP server per API source, the
@@ -45,7 +79,7 @@ only.
 ### 2. Broker store
 
 ```bash
-docker compose up -d
+docker compose up -d postgres
 docker exec -i factigent_pgvector psql -U factigent_app -d factigent_chatbot < scripts/init_db.sql
 ```
 
@@ -139,6 +173,10 @@ The response has `answer`, `status` (`answered`, `input_blocked` or `no_answer`)
 it can continue it. A failed LLM call returns 502. `GET /health` shows how many tools were
 loaded, and `/docs` has the OpenAPI page.
 
+- **The chat can ask back.** Asked "What is the temperature of the machine?", it replies "Which
+  machine do you mean?" with no `tool_calls`. Send the user's reply with the same `conversation_id`.
+- **Off-topic questions** get a fixed reply. When there is no data for a question about the
+  factory, the reply says what can't be looked up.
 - **Tools load at startup.** After `sync_tools` and `embed_tools`, restart the API.
 - **`BROKER_DEBUG=true`** prints the retrieval shortlist and each tool decision, like the CLI.
 
@@ -167,6 +205,10 @@ running with `BRAIN_AUTH_ENABLED=false`.
 
 ## Troubleshooting
 
+- **Docker: `dependency failed to start`:** run `docker compose logs` with the service it names. For
+  `mcp-predictive-maintenance`, the host in `OPENAPI_SOURCES_JSON` is a placeholder or can't be reached.
+- **Docker: Brain questions fail but others work:** ClickHouse can't be reached. Check `CLICKHOUSE_URL`
+  and your VPN.
 - **`Can't read the predictive_maintenance API spec`** from `run_local.sh`: the host in
   `OPENAPI_SOURCES_JSON` is still a placeholder, or you can't reach that server.
 - **`No tool embeddings exist for the configured embedding model`:** the tool search index was

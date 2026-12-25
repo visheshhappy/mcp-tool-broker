@@ -17,7 +17,10 @@ Storing messages and keeping conversation history are left to the caller.
 
 from __future__ import annotations
 
+import asyncio
+import difflib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,6 +55,9 @@ from mcp_broker.models import ChatTurn, UserContext
 from mcp_broker.registry import ToolRegistry
 from mcp_broker.request_context import TrustedRequestContext
 
+# Earlier questions that help find the tools for a follow-up such as "Capsule_Filling".
+FOLLOW_UP_QUESTIONS = 2
+
 NO_SUPPORTED_TOOL_ANSWER = (
     "I can only answer questions supported by the available Factigent "
     "APIs and machine/business data."
@@ -61,6 +67,45 @@ UNRESOLVED_TOOL_ANSWER = (
     "I could not safely resolve the selected API tool from the "
     "authorized shortlist."
 )
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if len(w) >= 4}
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def copied_example(tool: Any, arguments: dict[str, Any], conversation: str) -> str | None:
+    """
+    The required field whose value the model took from the tool's own examples.
+
+    Descriptions name a machine ("What is the temperature of Capsule_Filling?")
+    and a small model can answer for that one when the user named none. A value
+    counts as copied when the tool's text has it and nothing like it is in the
+    conversation; a misspelled or partial name still counts as the user's.
+    """
+
+    schema = tool.input_schema or {}
+    examples = _squash(f"{tool.description} {json.dumps(schema, default=str)}")
+    said = _squash(conversation)
+    said_words = _words(conversation)
+
+    for name in schema.get("required") or []:
+        value = arguments.get(name)
+        field_schema = (schema.get("properties") or {}).get(name) or {}
+        if not isinstance(value, str) or "enum" in field_schema:
+            continue
+        wanted = _squash(value)
+        if not wanted or wanted in said or wanted not in examples:
+            continue
+        if not any(
+            difflib.get_close_matches(word, said_words, n=1, cutoff=0.8)
+            for word in _words(value)
+        ):
+            return name
+    return None
 
 
 @dataclass
@@ -114,6 +159,41 @@ class ChatEngine:
     def _log(self, *parts: Any) -> None:
         if self.debug:
             print(*parts)
+
+    async def _find_tools(
+        self,
+        query: str,
+        user: UserContext,
+        history: list[ChatTurn],
+    ) -> list[Any]:
+        """
+        The shortlist of read-only tools for a question. A follow-up can make
+        sense only with the questions before it, so those are searched for as
+        well. The question on its own always gets its full shortlist, which
+        keeps a change of subject working.
+        """
+
+        earlier = [turn.content for turn in history if turn.role == "user"]
+        searches = [query]
+        if earlier:
+            searches.append("\n".join([*earlier[-FOLLOW_UP_QUESTIONS:], query]))
+
+        results = await asyncio.gather(
+            *(
+                self.retriever.retrieve(
+                    query=search, user=user, limit=RETRIEVAL_LIMIT
+                )
+                for search in searches
+            )
+        )
+
+        found: dict[tuple[str, str], Any] = {}
+        for candidates in results:
+            usable = [c for c in candidates if is_read_only_tool(c.tool)]
+            for candidate in usable[:LLM_SHORTLIST_LIMIT]:
+                key = (candidate.tool.server_name, candidate.tool.name)
+                found.setdefault(key, candidate)
+        return list(found.values())
 
     async def answer(
         self,
@@ -174,17 +254,9 @@ class ChatEngine:
             previous_context_size = len(tool_context)
 
             with chat_metrics.step("search_tools"):
-                candidates = await self.retriever.retrieve(
-                    query=retrieval_query,
-                    user=user,
-                    limit=RETRIEVAL_LIMIT,
+                candidates = await self._find_tools(
+                    retrieval_query, user, history
                 )
-
-            candidates = [
-                candidate
-                for candidate in candidates
-                if is_read_only_tool(candidate.tool)
-            ][:LLM_SHORTLIST_LIMIT]
 
             if not candidates:
                 if not tool_context:
@@ -214,7 +286,11 @@ class ChatEngine:
 
             if not decision.tool_name:
                 if not tool_context:
-                    final_answer = NO_SUPPORTED_TOOL_ANSWER
+                    # The model's question ("Which machine?") or what it
+                    # cannot look up. It has none for off-topic questions.
+                    final_answer = (
+                        decision.direct_answer or NO_SUPPORTED_TOOL_ANSWER
+                    )
                 break
 
             selected_tool = build_candidate_map(candidate_tools).get(
@@ -246,6 +322,29 @@ class ChatEngine:
             arguments, _ = validate_arguments(selected_tool, trusted_arguments)
             arguments = apply_required_schema_defaults(selected_tool, arguments)
             arguments = canonicalize_schema_values(selected_tool, arguments)
+
+            example_field = copied_example(
+                selected_tool,
+                arguments,
+                "\n".join(
+                    [
+                        query,
+                        *(turn.content for turn in history),
+                        json.dumps(
+                            [tool_context, conversation_context],
+                            ensure_ascii=False,
+                            default=str,
+                        ),
+                    ]
+                ),
+            )
+            if example_field:
+                self._log("\nValue copied from the tool's example:", example_field)
+                # machineId -> machine
+                label = re.sub(r"(?<=[a-z])([A-Z])", r" \1", example_field).lower()
+                label = re.sub(r"[ _]id$", "", label).replace("_", " ")
+                final_answer = f"Which {label} do you mean?"
+                break
 
             (
                 arguments,

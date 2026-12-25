@@ -1640,7 +1640,8 @@ def compact_value(
 
             if scalar_list
 
-            else 30
+            # Enough for every machine, or every sensor of one machine.
+            else 100
 
         )
 

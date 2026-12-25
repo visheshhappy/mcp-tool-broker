@@ -80,6 +80,8 @@ Selection rules:
 5. Arguments:
    - include a value when the user explicitly supplied it;
    - or when the exact value was returned by an earlier successful MCP result;
+   - or when it is in the conversation history: a short reply such as a machine
+     name answers your last question, so apply it to the user's earlier request;
    - omit unknown optional fields;
    - never fabricate required fields.
 
@@ -97,12 +99,22 @@ Selection rules:
 
 8. Never select mutating tools for an informational question.
 
-9. If none of the supplied tools can materially help answer the Factigent
-   question, return tool_name=null and a short direct_answer explaining that
-   the required data/tool is not available. Do not choose an unrelated tool.
+9. If a tool fits but needs a value only the user can give (for example they
+   say "the machine" without naming one, and the conversation does not tell
+   you which), return tool_name=null and a direct_answer that asks for it in
+   one short question. Do not ask when a tool can answer for all machines.
 
-10. Do not answer the user's data question in direct_answer when a suitable
-    tool is available.
+10. If none of the supplied tools can materially help answer a question about
+    the factory, return tool_name=null and a direct_answer of one or two
+    sentences: what you cannot look up, and the closest thing the user can ask
+    instead. Do not choose an unrelated tool.
+
+11. If the question is not about the factory (general knowledge, coding, small
+    talk), return tool_name=null and direct_answer=null.
+
+12. The user reads direct_answer as it is. Write it for a factory worker: never
+    mention tools, APIs, schemas or a shortlist. It must never contain an
+    answer, a fact, or a value: those come only from tool results.
 """.strip()
 
 
@@ -157,6 +169,8 @@ Rules:
 11. Do not claim a site/zone/line/cell filter was applied unless it appears in
     the executed arguments or was explicitly established by validated context.
 12. Keep the answer concise, but include all information explicitly requested.
+13. When a result has a "note", it limits what the data can show. Always tell the
+    user what it says, in your own words.
 """.strip()
 
 
