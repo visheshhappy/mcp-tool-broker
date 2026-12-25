@@ -369,7 +369,8 @@ class ConversationStore:
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """
-        Return the most recently updated conversations.
+        Return the most recently updated conversations that have messages.
+        A first question that was blocked or failed leaves an empty one.
 
         Intended for CLI/UI history pickers. It does not load message
         bodies and does not touch pgvector.
@@ -395,9 +396,16 @@ class ConversationStore:
                             'Untitled conversation'
                         ) AS title,
                         created_at,
-                        updated_at
-                    FROM conversations
+                        updated_at,
+                        m.message_count
+                    FROM conversations AS c
+                    CROSS JOIN LATERAL (
+                        SELECT COUNT(*) AS message_count
+                        FROM conversation_messages
+                        WHERE conversation_id = c.id
+                    ) AS m
                     WHERE user_id = %s
+                    AND m.message_count > 0
                     ORDER BY
                         updated_at DESC,
                         created_at DESC
@@ -414,6 +422,7 @@ class ConversationStore:
                 "title": str(row[1]),
                 "created_at": row[2],
                 "updated_at": row[3],
+                "message_count": int(row[4]),
             }
             for row in rows
         ]
@@ -573,6 +582,32 @@ class ConversationStore:
             )
 
         return history
+
+    async def rename_conversation(
+        self,
+        user_id: str,
+        conversation_id: str,
+        title: str,
+    ) -> bool:
+        """Keeps updated_at, so the conversation stays in its place in the list."""
+        async with self._pool().connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE conversations
+                    SET title = %s
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (
+                        title,
+                        self._normalize_conversation_id(conversation_id),
+                        self._normalize_user_id(user_id),
+                    ),
+                )
+                renamed = cur.rowcount > 0
+            await conn.commit()
+        return renamed
+
     async def delete_conversation(
         self,
         user_id: str,
