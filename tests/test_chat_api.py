@@ -14,6 +14,8 @@ from mcp_broker.chat_engine import ChatOutcome, ToolCallRecord
 from mcp_broker.mcp_gateway import _forward_headers
 from jwt_helpers import PUBLIC_KEY, make_token
 
+NOW = "2026-12-25T10:00:00Z"
+
 
 class FakeStore:
     def __init__(self):
@@ -34,6 +36,30 @@ class FakeStore:
 
     async def add_message(self, *, user_id, conversation_id, role, content):
         self.messages.append((conversation_id, role, content))
+
+    async def list_recent_conversations(self, *, user_id, limit):
+        return [
+            {"id": id, "title": "t", "created_at": NOW, "updated_at": NOW, "message_count": 2}
+            for id, owner in self.conversations.items()
+            if owner == user_id
+        ][:limit]
+
+    async def get_all_messages(self, *, user_id, conversation_id):
+        return [
+            {"id": n, "role": m[1], "content": m[2], "created_at": NOW}
+            for n, m in enumerate(self.messages)
+            if m[0] == conversation_id and self.conversations[conversation_id] == user_id
+        ]
+
+    async def rename_conversation(self, *, user_id, conversation_id, title):
+        self.renamed = title
+        return self.conversations.get(conversation_id) == user_id
+
+    async def delete_conversation(self, *, user_id, conversation_id):
+        if self.conversations.get(conversation_id) != user_id:
+            return False
+        del self.conversations[conversation_id]
+        return True
 
 
 class FakeEngine:
@@ -158,3 +184,60 @@ def test_health_names_the_llm():
     client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
     body = client.get("/health").json()
     assert (body["llm_provider"], body["llm_model"]) == ("local", "test-model")
+
+
+def signed_in(client, method, path="", user="u1", **kwargs):
+    headers = {"Authorization": f"Bearer {make_token(sub=user)}"}
+    return client.request(method, f"/v1/conversations{path}", headers=headers, **kwargs)
+
+
+def test_a_user_lists_opens_renames_and_deletes_a_conversation():
+    client = client_with(ChatOutcome(status="answered", answer="9 machines.", query="How many?"))
+    id = ask(client, {"query": "How many?"}).json()["conversation_id"]
+
+    [listed] = signed_in(client, "GET").json()["conversations"]
+    assert (listed["id"], listed["message_count"]) == (id, 2)
+    opened = signed_in(client, "GET", f"/{id}").json()
+    assert [(m["role"], m["content"]) for m in opened["messages"]] == [
+        ("user", "How many?"),
+        ("assistant", "9 machines."),
+    ]
+    assert signed_in(client, "PATCH", f"/{id}", json={"title": " Count "}).status_code == 204
+    assert api.state.conversation_store.renamed == "Count"
+    assert signed_in(client, "DELETE", f"/{id}").status_code == 204
+    assert id not in api.state.contexts
+    assert signed_in(client, "GET", f"/{id}").status_code == 404
+    assert signed_in(client, "GET").json() == {"conversations": []}
+
+
+def test_another_users_conversation_looks_missing():
+    client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
+    id = ask(client, {"query": "q"}).json()["conversation_id"]
+    assert signed_in(client, "GET", user="u2").json() == {"conversations": []}
+    for method, body in (("GET", None), ("PATCH", {"title": "x"}), ("DELETE", None)):
+        assert signed_in(client, method, f"/{id}", user="u2", json=body).status_code == 404
+    assert signed_in(client, "GET", f"/{id}").status_code == 200
+
+
+def test_conversations_need_sign_in_and_valid_input():
+    client = client_with(ChatOutcome(status="answered"))
+    path = f"/v1/conversations/{uuid.uuid4()}"
+    for method, url in (("GET", "/v1/conversations"), ("GET", path), ("PATCH", path), ("DELETE", path)):
+        assert client.request(method, url).status_code == 401
+    assert signed_in(client, "GET", "/not-a-uuid").status_code == 422
+    assert signed_in(client, "GET", "?limit=0").status_code == 422
+    assert signed_in(client, "PATCH", f"/{uuid.uuid4()}", json={"title": "  "}).status_code == 422
+
+
+def test_a_conversation_deleted_while_answering_is_not_saved():
+    client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
+    store, engine = api.state.conversation_store, api.state.resources.engine
+    answer = engine.answer
+
+    async def answer_after_delete(**kwargs):
+        store.conversations.clear()
+        return await answer(**kwargs)
+
+    engine.answer = answer_after_delete
+    assert ask(client, {"query": "q"}).status_code == 404
+    assert store.messages == []

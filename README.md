@@ -173,6 +173,17 @@ The response has `answer`, `status` (`answered`, `input_blocked` or `no_answer`)
 it can continue it. A failed LLM call returns 502. `GET /health` shows how many tools were
 loaded, and `/docs` has the OpenAPI page.
 
+**Past conversations** need the same token, and a user reaches only their own (404 otherwise):
+
+| Request | What it does |
+|---|---|
+| `GET /v1/conversations?limit=50` | Lists them, latest first, with title and number of messages (at most 200) |
+| `GET /v1/conversations/{id}` | All its messages, oldest first |
+| `PATCH /v1/conversations/{id}` with `{"title": "..."}` | Renames it |
+| `DELETE /v1/conversations/{id}` | Deletes it and its messages for good |
+
+Blocked questions and failed LLM calls are not saved. Nothing deletes old conversations automatically.
+
 - **The chat can ask back.** Asked "What is the temperature of the machine?", it replies "Which
   machine do you mean?" with no `tool_calls`. Send the user's reply with the same `conversation_id`.
 - **Follow-ups are completed first.** One short LLM call turns the reply "Capsule_Filling" into "What is

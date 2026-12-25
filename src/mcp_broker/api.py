@@ -4,8 +4,9 @@ Factigent chat API: the broker's tool workflow over HTTP.
 POST /v1/chat answers one question, using the same engine as the CLI
 (mcp_broker.chat_engine). Conversations are stored in PostgreSQL, so a
 client continues one by sending back the conversation_id it was given.
+/v1/conversations lists, opens, renames and deletes the user's own.
 
-Every chat request needs the user's Factigent login token
+Every request except /health needs the user's Factigent login token
 (Authorization: Bearer <jwt>); see mcp_broker.auth. The token is passed on
 to the APIs the tools call, so each API sees the same user.
 
@@ -18,11 +19,13 @@ from __future__ import annotations
 import os
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from mcp_broker import chat_metrics
 from mcp_broker.auth import (
@@ -84,6 +87,36 @@ class ChatResponse(BaseModel):
         default_factory=list,
         description="The API tools called to produce the answer, in order.",
     )
+
+
+class Conversation(BaseModel):
+    id: str
+    title: str = Field(description="The first question, shortened, unless renamed.")
+    created_at: datetime
+    updated_at: datetime
+    message_count: int
+
+
+class ConversationList(BaseModel):
+    conversations: list[Conversation]
+
+
+class Message(BaseModel):
+    id: int
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+
+
+class ConversationMessages(BaseModel):
+    id: str
+    messages: list[Message] = Field(description="Oldest first.")
+
+
+class RenameRequest(BaseModel):
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+    ]
 
 
 class HealthResponse(BaseModel):
@@ -262,6 +295,11 @@ async def current_identity(
         raise HTTPException(status_code=403, detail=str(exc))
 
 
+def _not_found() -> HTTPException:
+    """The same for someone else's conversation, so ids can't be probed."""
+    return HTTPException(status_code=404, detail="Conversation not found.")
+
+
 def _user_context(identity: Identity) -> UserContext:
     # Tool policies match roles without the ROLE_ prefix ("admin") and
     # permissions as scopes.
@@ -314,7 +352,7 @@ async def _answer(
                 )
 
             if not exists:
-                raise HTTPException(status_code=404, detail="Conversation not found.")
+                raise _not_found()
 
             history = await store.get_recent_turns(
                 user_id=user_id,
@@ -361,6 +399,9 @@ async def _answer(
         status = "answered"
 
     with chat_metrics.step("save_messages"):
+        # Deleted by its user while the answer was being written.
+        if not await store.exists(user_id=user_id, conversation_id=conversation_id):
+            raise _not_found()
         await store.add_message(
             user_id=user_id,
             conversation_id=conversation_id,
@@ -388,3 +429,57 @@ async def _answer(
             for call in outcome.tool_calls
         ],
     )
+
+
+@app.get("/v1/conversations", response_model=ConversationList)
+async def list_conversations(
+    limit: int = Query(default=50, ge=1, le=200),
+    identity: Identity = Depends(current_identity),
+) -> dict[str, Any]:
+    """The signed-in user's conversations, latest first."""
+    return {
+        "conversations": await state.conversation_store.list_recent_conversations(
+            user_id=identity.user_id, limit=limit
+        )
+    }
+
+
+@app.get("/v1/conversations/{conversation_id}", response_model=ConversationMessages)
+async def open_conversation(
+    conversation_id: UUID,
+    identity: Identity = Depends(current_identity),
+) -> dict[str, Any]:
+    owned = {"user_id": identity.user_id, "conversation_id": str(conversation_id)}
+    if not await state.conversation_store.exists(**owned):
+        raise _not_found()
+    return {
+        "id": str(conversation_id),
+        "messages": await state.conversation_store.get_all_messages(**owned),
+    }
+
+
+@app.patch("/v1/conversations/{conversation_id}", status_code=204)
+async def rename_conversation(
+    conversation_id: UUID,
+    request: RenameRequest,
+    identity: Identity = Depends(current_identity),
+) -> None:
+    if not await state.conversation_store.rename_conversation(
+        user_id=identity.user_id,
+        conversation_id=str(conversation_id),
+        title=request.title,
+    ):
+        raise _not_found()
+
+
+@app.delete("/v1/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: UUID,
+    identity: Identity = Depends(current_identity),
+) -> None:
+    """Deletes the conversation and its messages for good."""
+    if not await state.conversation_store.delete_conversation(
+        user_id=identity.user_id, conversation_id=str(conversation_id)
+    ):
+        raise _not_found()
+    state.contexts.pop(str(conversation_id), None)
