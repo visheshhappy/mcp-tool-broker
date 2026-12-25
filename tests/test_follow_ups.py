@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import re
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from mcp_broker.chat_engine import (
 )
 from mcp_broker.cli import compact_value
 from mcp_broker.guardrails import GuardrailResult
+from mcp_broker.llm import OpenAICompatibleChatModel
 from mcp_broker.models import ChatTurn, ToolDescriptor, UserContext
 from test_chat_metrics import engine_with, llm_replying
 
@@ -106,6 +109,44 @@ def test_an_llm_failure_is_reported(monkeypatch):
 def test_a_first_question_is_not_rewritten(monkeypatch):
     searches, _ = follow_up(monkeypatch, None, history=[])
     assert searches == ["Capsule_Filling"]
+
+
+def test_every_step_that_reads_a_relative_period_knows_the_time(monkeypatch):
+    """Without it "between 48 and 24 hours ago" can't be matched to a result's dates."""
+    llm = llm_replying(
+        json.dumps({"question": "How many machines were there between 48 and 24 hours ago?"}),
+        json.dumps({"tool_name": "getPlantLayout", "arguments": {}, "direct_answer": None}),
+        '{"needs_more_tools": false}',
+        "9 machines.",
+    )
+    prompts = []
+    send = llm._generate_text
+
+    async def generate(prompt, max_output_tokens):
+        prompts.append(prompt)
+        return await send(prompt, max_output_tokens)
+
+    llm._generate_text = generate
+    assert ask(engine_with(llm, monkeypatch), "and the day before that?", HISTORY).answer == "9 machines."
+    # The rewrite counts back from the earlier period, so it needs no time.
+    assert ["CURRENT TIME (UTC)" in prompt for prompt in prompts] == [False, True, True, True]
+
+
+@pytest.mark.parametrize(
+    "question, seconds",
+    [
+        ("Units of MACH-1 between 48 and 24 hours ago?", (172800, 86400)),
+        ("Units of MACH-1 between 7 and 14 days ago?", (1209600, 604800)),
+        ("Units of MACH-1 in the last 24 hours?", None),
+        ("Between 999999 and 2 weeks ago?", None),
+    ],
+)
+def test_the_dates_of_a_period_are_worked_out_in_code(question, seconds):
+    text = OpenAICompatibleChatModel._time_context(question)
+    now, *period = [
+        datetime.fromisoformat(time) for time in re.findall(r"\d{4}-\d\d-\d\dT[\d:]+Z", text)
+    ]
+    assert [(now - time).total_seconds() for time in period] == list(seconds or ())
 
 
 def test_all_machines_reach_the_model():

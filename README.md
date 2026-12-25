@@ -177,6 +177,7 @@ loaded, and `/docs` has the OpenAPI page.
   machine do you mean?" with no `tool_calls`. Send the user's reply with the same `conversation_id`.
 - **Follow-ups are completed first.** One short LLM call turns the reply "Capsule_Filling" into "What is
   the temperature of Capsule_Filling?" before the tools are searched. The conversation keeps the user's words.
+  "And the 24 hours before that?" becomes "between 48 and 24 hours ago", and the code works out its dates.
 - **Off-topic questions** get a fixed reply. When there is no data for a question about the
   factory, the reply says what can't be looked up.
 - **Tools load at startup.** After `sync_tools` and `embed_tools`, restart the API.
