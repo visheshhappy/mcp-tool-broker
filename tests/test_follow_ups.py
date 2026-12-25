@@ -2,17 +2,19 @@
 
 import asyncio
 import json
+import re
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
 from mcp_broker.chat_engine import (
-    LLM_SHORTLIST_LIMIT,
     NO_SUPPORTED_TOOL_ANSWER,
     copied_example,
 )
 from mcp_broker.cli import compact_value
 from mcp_broker.guardrails import GuardrailResult
+from mcp_broker.llm import OpenAICompatibleChatModel
 from mcp_broker.models import ChatTurn, ToolDescriptor, UserContext
 from test_chat_metrics import engine_with, llm_replying
 
@@ -53,47 +55,98 @@ def test_the_models_question_goes_through_the_output_guardrails(monkeypatch):
     assert (outcome.answer, outcome.output_blocked) == ("No.", True)
 
 
-def candidates(prefix, count):
-    return [
-        SimpleNamespace(tool=ToolDescriptor(name=f"{prefix}{i}", server_name="brain", description="", input_schema={}))
-        for i in range(count)
-    ]
+HISTORY = [
+    ChatTurn(role="user", content="What is the temperature of the machine?"),
+    ChatTurn(role="assistant", content="Which machine?"),
+]
+COMPLETE = "What is the temperature of Capsule_Filling?"
 
 
-def find(monkeypatch, history):
+def follow_up(monkeypatch, rewrite, history=HISTORY, guard=None):
+    """What the tools are searched for, and the outcome, for the reply "Capsule_Filling"."""
     searches = []
+    replies = [rewrite] if history else []
+    engine = engine_with(llm_replying(*replies, no_tool("Which one?")), monkeypatch)
 
     async def retrieve(query, **_):
         searches.append(query)
-        # The search with the earlier questions finds one tool the other one also finds.
-        return candidates("alone", 12) if "\n" not in query else candidates("alone", 1) + candidates("together", 12)
+        return [SimpleNamespace(tool=LATEST)]
 
-    engine = engine_with(None, monkeypatch)
     engine.retriever = SimpleNamespace(retrieve=retrieve)
-    found = asyncio.run(engine._find_tools("Capsule_Filling", UserContext(user_id="u1"), history))
-    return searches, [c.tool.name for c in found]
+    if guard:
+        engine.guardrails.validate_input = guard
+    return searches, ask(engine, "Capsule_Filling", history)
 
 
-def test_a_reply_is_searched_together_with_the_earlier_questions(monkeypatch):
-    searches, names = find(
-        monkeypatch,
-        [
-            ChatTurn(role="user", content="What is the temperature of the machine?"),
-            ChatTurn(role="assistant", content="Which machine?"),
-        ],
-    )
-    assert searches == [
-        "Capsule_Filling",
-        "What is the temperature of the machine?\nCapsule_Filling",
-    ]
-    assert names[:LLM_SHORTLIST_LIMIT] == [f"alone{i}" for i in range(LLM_SHORTLIST_LIMIT)]
-    assert names[LLM_SHORTLIST_LIMIT:] == [f"together{i}" for i in range(LLM_SHORTLIST_LIMIT - 1)]
+def test_a_reply_is_searched_as_a_complete_question_and_stored_as_typed(monkeypatch):
+    searches, outcome = follow_up(monkeypatch, json.dumps({"question": COMPLETE}))
+    assert searches == [COMPLETE]
+    assert outcome.query == "Capsule_Filling"
 
 
-def test_a_first_question_is_searched_once(monkeypatch):
-    searches, names = find(monkeypatch, [])
+@pytest.mark.parametrize("rewrite", ["not json", '{"question": null}', json.dumps({"question": "x" * 1001})])
+def test_a_failed_rewrite_uses_the_users_words(monkeypatch, rewrite):
+    searches, _ = follow_up(monkeypatch, rewrite)
     assert searches == ["Capsule_Filling"]
-    assert len(names) == LLM_SHORTLIST_LIMIT
+
+
+def test_a_rewrite_the_guardrails_refuse_is_not_used(monkeypatch):
+    searches, outcome = follow_up(
+        monkeypatch,
+        json.dumps({"question": "bad"}),
+        guard=lambda text: GuardrailResult(allowed=text != "bad"),
+    )
+    assert (searches, outcome.status) == (["Capsule_Filling"], "answered")
+
+
+def test_an_llm_failure_is_reported(monkeypatch):
+    engine = engine_with(llm_replying(), monkeypatch)
+    engine.llm.max_retries = 1
+    outcome = ask(engine, "Capsule_Filling", HISTORY)
+    assert (outcome.status, outcome.query) == ("llm_error", "Capsule_Filling")
+
+
+def test_a_first_question_is_not_rewritten(monkeypatch):
+    searches, _ = follow_up(monkeypatch, None, history=[])
+    assert searches == ["Capsule_Filling"]
+
+
+def test_every_step_that_reads_a_relative_period_knows_the_time(monkeypatch):
+    """Without it "between 48 and 24 hours ago" can't be matched to a result's dates."""
+    llm = llm_replying(
+        json.dumps({"question": "How many machines were there between 48 and 24 hours ago?"}),
+        json.dumps({"tool_name": "getPlantLayout", "arguments": {}, "direct_answer": None}),
+        '{"needs_more_tools": false}',
+        "9 machines.",
+    )
+    prompts = []
+    send = llm._generate_text
+
+    async def generate(prompt, max_output_tokens):
+        prompts.append(prompt)
+        return await send(prompt, max_output_tokens)
+
+    llm._generate_text = generate
+    assert ask(engine_with(llm, monkeypatch), "and the day before that?", HISTORY).answer == "9 machines."
+    # The rewrite counts back from the earlier period, so it needs no time.
+    assert ["CURRENT TIME (UTC)" in prompt for prompt in prompts] == [False, True, True, True]
+
+
+@pytest.mark.parametrize(
+    "question, seconds",
+    [
+        ("Units of MACH-1 between 48 and 24 hours ago?", (172800, 86400)),
+        ("Units of MACH-1 between 7 and 14 days ago?", (1209600, 604800)),
+        ("Units of MACH-1 in the last 24 hours?", None),
+        ("Between 999999 and 2 weeks ago?", None),
+    ],
+)
+def test_the_dates_of_a_period_are_worked_out_in_code(question, seconds):
+    text = OpenAICompatibleChatModel._time_context(question)
+    now, *period = [
+        datetime.fromisoformat(time) for time in re.findall(r"\d{4}-\d\d-\d\dT[\d:]+Z", text)
+    ]
+    assert [(now - time).total_seconds() for time in period] == list(seconds or ())
 
 
 def test_all_machines_reach_the_model():

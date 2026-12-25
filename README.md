@@ -175,6 +175,9 @@ loaded, and `/docs` has the OpenAPI page.
 
 - **The chat can ask back.** Asked "What is the temperature of the machine?", it replies "Which
   machine do you mean?" with no `tool_calls`. Send the user's reply with the same `conversation_id`.
+- **Follow-ups are completed first.** One short LLM call turns the reply "Capsule_Filling" into "What is
+  the temperature of Capsule_Filling?" before the tools are searched. The conversation keeps the user's words.
+  "And the 24 hours before that?" becomes "between 48 and 24 hours ago", and the code works out its dates.
 - **Off-topic questions** get a fixed reply. When there is no data for a question about the
   factory, the reply says what can't be looked up.
 - **Tools load at startup.** After `sync_tools` and `embed_tools`, restart the API.
@@ -364,9 +367,9 @@ prefixed `[chat]` under `scripts/run_local.sh`. That script also appends it to
 has:
 
 - **`total_ms` and `steps`:** time in total and per step: `load_conversation`,
-  `input_guardrails`, `search_tools`, `choose_tool`, `call_tool`, `tool_result_guardrails`,
-  `check_if_done`, `write_answer`, `output_guardrails`, `save_messages`. A step that runs more
-  than once is added up, with its number of `calls`. `other_ms` is time outside every step.
+  `input_guardrails`, `complete_question` (follow-ups only), `search_tools`, `choose_tool`,
+  `call_tool`, `tool_result_guardrails`, `check_if_done`, `write_answer`, `output_guardrails`,
+  `save_messages`. A step that runs more than once is added up, with its number of `calls`. `other_ms` is time outside every step.
 - **`tools`:** each API tool called, with its time and success.
 - **`llm`:** calls and tokens as reported by the model. `cached_input_tokens` and
   `reasoning_tokens` are parts of the input and output counts. `failed_attempts` counts calls
