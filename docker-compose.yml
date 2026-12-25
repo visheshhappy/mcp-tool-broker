@@ -1,3 +1,31 @@
+# The whole backend: docker compose up --build
+# Only the broker store, for running the rest yourself: docker compose up -d postgres
+#
+# Settings come from .env (README, "Run with Docker"). Ports are open to this machine only,
+# except the store's.
+
+x-broker: &broker
+  image: mcp-tool-broker
+  build: .
+  env_file: .env
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+# Inside a container, 127.0.0.1 is the container itself, so these replace .env's local addresses.
+x-broker-settings: &broker-settings
+  DATABASE_URL: postgresql://factigent_app:factigent_dev_password@postgres:5432/factigent_chatbot
+  MCP_SERVERS_JSON: '{"predictive_maintenance":"http://mcp-predictive-maintenance:8001/mcp","brain":"http://mcp-brain:8004/mcp"}'
+  LOCAL_LLM_BASE_URL: ${DOCKER_LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+  # Can also be set for one run: LLM_PROVIDER=local docker compose up
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+
+x-mcp-healthcheck: &mcp-healthcheck
+  test: ["CMD-SHELL", "python -c \"import os,socket; socket.create_connection(('127.0.0.1', int(os.environ['MCP_PORT'])), 3)\""]
+  interval: 5s
+  timeout: 5s
+  retries: 5
+  start_period: 60s
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
@@ -24,6 +52,97 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  brain-api:
+    image: factigent-brain-api
+    build: ${BRAIN_API_DIR:-../factigent-brain-api}
+    # A name without a value is passed on from .env, and left out when .env doesn't have it.
+    environment:
+      - CLICKHOUSE_URL
+      - CLICKHOUSE_USER
+      - CLICKHOUSE_PASSWORD
+      - CLICKHOUSE_DATABASE
+      - BRAIN_AUTH_ENABLED
+      - BRAIN_ALLOWED_ROLES
+      - FACTIGENT_JWT_ISSUER
+      - FACTIGENT_JWT_PUBLIC_KEY_PATH=/run/factigent/public_key
+    volumes:
+      - ${FACTIGENT_JWT_PUBLIC_KEY_PATH:-/dev/null}:/run/factigent/public_key:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${BRAIN_PORT:-8090}:8090"
+    # The spec, not /actuator/health: that one is down whenever ClickHouse is, and the chat can
+    # still answer Predictive Maintenance questions then.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:8090/v3/api-docs"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+  mcp-brain:
+    <<: *broker
+    command: python -m mcp_broker.mcp_server
+    environment:
+      OPENAPI_SOURCE_NAME: brain
+      OPENAPI_SOURCES_JSON: '{"brain":{"openapi_url":"http://brain-api:8090/v3/api-docs","api_base_url":"http://brain-api:8090"}}'
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8004
+    healthcheck: *mcp-healthcheck
+    # It reads the API's spec once, at startup.
+    depends_on:
+      brain-api:
+        condition: service_healthy
+
+  mcp-predictive-maintenance:
+    <<: *broker
+    command: python -m mcp_broker.mcp_server
+    environment:
+      OPENAPI_SOURCE_NAME: predictive_maintenance
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8001
+    healthcheck: *mcp-healthcheck
+
+  # Runs once per start: loads the tools and their search index, then exits.
+  catalogue:
+    <<: *broker
+    command: >-
+      sh -c "python -m mcp_broker.init_db
+      && python -m mcp_broker.local_models
+      && python -m mcp_broker.sync_tools
+      && python -m mcp_broker.embed_tools"
+    environment:
+      <<: *broker-settings
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mcp-brain:
+        condition: service_healthy
+      mcp-predictive-maintenance:
+        condition: service_healthy
+
+  chat-api:
+    <<: *broker
+    environment:
+      <<: *broker-settings
+      FACTIGENT_JWT_PUBLIC_KEY_PATH: /run/factigent/public_key
+      # Local testing without a login: set this to true and BRAIN_AUTH_ENABLED to false.
+      AUTH_DISABLED: ${AUTH_DISABLED:-false}
+    volumes:
+      - ${FACTIGENT_JWT_PUBLIC_KEY_PATH:-/dev/null}:/run/factigent/public_key:ro
+    ports:
+      - "127.0.0.1:${CHAT_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=3)\""]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    # The tools are loaded at startup.
+    depends_on:
+      catalogue:
+        condition: service_completed_successfully
 
 volumes:
   factigent_pgdata:

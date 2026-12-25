@@ -1,0 +1,7 @@
+# Only what the broker needs, so .env can never end up in the image.
+*
+!requirements.txt
+!src
+!config
+!scripts/init_db.sql
+**/__pycache__
