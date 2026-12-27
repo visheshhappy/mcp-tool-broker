@@ -383,6 +383,16 @@ async def main() -> None:
                 f"saved/updated={saved}"
             )
 
+        removed = await store.delete_missing(
+            current=grouped_tools,
+            configured_servers=servers,
+        )
+
+        if removed:
+            print(
+                f"\nRemoved {removed} tools that no longer exist."
+            )
+
         total_in_db = (
             await store.count_tools()
         )

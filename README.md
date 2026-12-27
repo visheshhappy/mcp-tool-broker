@@ -9,11 +9,11 @@ can read data but never train, delete or start jobs.
 
 ## Run with Docker
 
-One command starts everything: the broker store, the Brain API, both MCP servers, the tool catalogue
+One command starts everything: the broker store, the Analytics API, both MCP servers, the tool catalogue
 and the chat API. To run the pieces yourself instead, see [Run locally](#run-locally).
 
-1. Clone [factigent-brain-api](https://github.com/visheshhappy/factigent-brain-api) next to this repo,
-   or set `BRAIN_API_DIR` in `.env` to its folder.
+1. Clone the `factigent` repo next to this one, or set `ANALYTICS_API_DIR` in `.env` to its
+   `factigent-analytics-api` folder.
 2. Create `.env` as in [One-time setup](#1-one-time-setup). Fill in `CLICKHOUSE_URL` too, and
    `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` if your ClickHouse needs them.
 3. Stop any copies you started by hand. They use the same ports (8090, 8100).
@@ -24,8 +24,8 @@ docker compose up --build
 ```
 
 It is ready when `docker compose ps` shows `chat-api` as healthy. The chat API is on
-<http://127.0.0.1:8100> and the Brain API on <http://127.0.0.1:8090>; `CHAT_PORT` and `BRAIN_PORT`
-change that. The first build downloads base images and packages, and takes a few minutes.
+<http://127.0.0.1:8100> and the Analytics API on <http://127.0.0.1:8090>; `CHAT_PORT` and
+`ANALYTICS_PORT` change that. The first build downloads base images and packages, and takes a few minutes.
 
 - **Without a login**, on your own machine only: put `AUTH_DISABLED=true` and
   `BRAIN_AUTH_ENABLED=false` in `.env`. The CLI needs this:
@@ -48,8 +48,8 @@ tool sync, the tool embeddings, and the broker itself (CLI or HTTP API).
 
 ### 1. One-time setup
 
-Needs Python 3.11+, Docker, and the [Factigent Brain
-API](https://github.com/visheshhappy/factigent-brain-api) (its README says how to start it).
+Needs Python 3.11+, Docker, and the Factigent Analytics API (`factigent-analytics-api` in the
+`factigent` repo; its README says how to start it).
 After pulling new code, run the `pip install` line again.
 
 ```bash
@@ -106,9 +106,9 @@ steps below.
 | Source | API it wraps | MCP server |
 |---|---|---|
 | `predictive_maintenance` | Predictive Maintenance API (dev cluster) | `http://127.0.0.1:8001/mcp` |
-| `brain` | Factigent Brain API, run locally from `factigent-brain-api` on 8090 | `http://127.0.0.1:8004/mcp` |
+| `analytics` | Factigent Analytics API, run locally on 8080. Its `/v3/api-docs/chat` spec lists only the operations meant for the chat | `http://127.0.0.1:8005/mcp` |
 
-Start the Brain API first: its MCP server reads the API's spec once at startup.
+Start the Analytics API first: its MCP server reads the API's spec once at startup.
 
 Terminal 1:
 
@@ -123,15 +123,15 @@ Terminal 2:
 ```bash
 source .venv/bin/activate
 cd src
-OPENAPI_SOURCE_NAME=brain MCP_PORT=8004 python -m mcp_broker.mcp_server
+OPENAPI_SOURCE_NAME=analytics MCP_PORT=8005 python -m mcp_broker.mcp_server
 ```
 
 Each prints how many operations it exposes. Every source in `MCP_SERVERS_JSON` must be
 running before step 4: the sync stops at the first server it can't reach. To add a source,
 give it a name, add it to both JSON settings, and start its server on a new port.
 
-When an API changes (for example a new Brain API endpoint), restart its MCP server, then
-re-run step 4.
+When an API changes (for example a new Analytics API endpoint), restart its MCP server, then
+re-run step 4. It also removes tools that no longer exist.
 
 ### 4. Load the tool catalogue (terminal 3; re-run whenever an API changes)
 
@@ -208,20 +208,20 @@ The chat API accepts only tokens issued by the Factigent auth service (`src/mcp_
 - **The user:** `sub` names the user who owns the conversation. Token roles (without `ROLE_`)
   and permissions are what tool policies in `config/tool_policies.json` can require.
 - **Passed on:** the token goes with every tool call as `Fact-Auth-Token`, and the MCP servers
-  forward only that header to their API. The Brain API checks it again and shows only the sites
+  forward only that header to their API. The Analytics API checks it again and shows only the sites
   in the token's `locationaccess` claim.
 - **Local testing without a token:** `AUTH_DISABLED=true` lets any caller in and trusts
-  `X-User-Id`. Run the Brain API with `BRAIN_AUTH_ENABLED=false` too. Never use either in a
+  `X-User-Id`. Run the Analytics API with `BRAIN_AUTH_ENABLED=false` too. Never use either in a
   shared environment.
 
-The CLI doesn't sign in. It calls the MCP servers directly, so it only works against a Brain API
-running with `BRAIN_AUTH_ENABLED=false`.
+The CLI doesn't sign in. It calls the MCP servers directly, so it only works against an
+Analytics API running with `BRAIN_AUTH_ENABLED=false`.
 
 ## Troubleshooting
 
 - **Docker: `dependency failed to start`:** run `docker compose logs` with the service it names. For
   `mcp-predictive-maintenance`, the host in `OPENAPI_SOURCES_JSON` is a placeholder or can't be reached.
-- **Docker: Brain questions fail but others work:** ClickHouse can't be reached. Check `CLICKHOUSE_URL`
+- **Docker: Analytics questions fail but others work:** ClickHouse can't be reached. Check `CLICKHOUSE_URL`
   and your VPN.
 - **`Can't read the predictive_maintenance API spec`** from `run_local.sh`: the host in
   `OPENAPI_SOURCES_JSON` is still a placeholder, or you can't reach that server.
@@ -230,14 +230,16 @@ running with `BRAIN_AUTH_ENABLED=false`.
 - **`RuntimeError: Client failed to connect: All connection attempts failed`** in `sync_tools`,
   the CLI or the chat API: one of the MCP servers in `MCP_SERVERS_JSON` isn't running. The
   "Configured MCP servers" lines show the URLs; start the missing one (step 3). Check with
-  `lsof -nP -iTCP:8001 -iTCP:8004 -sTCP:LISTEN`.
+  `lsof -nP -iTCP:8001 -iTCP:8005 -sTCP:LISTEN`.
 - **401 from the chat API:** the token is missing, expired, signed with another key, or
   `FACTIGENT_JWT_PUBLIC_KEY_PATH` points at the wrong key. The `detail` says which.
-- **Brain tools fail with 401 in `tool_calls`:** the Brain API uses a different public key from
-  the chat API, or the brain MCP server was started before this version and doesn't forward the
+- **Analytics tools fail with 401 in `tool_calls`:** the Analytics API uses a different public key
+  from the chat API, or its MCP server was started before this version and doesn't forward the
   token. Restart it.
-- **A Brain API endpoint is missing from answers:** the brain MCP server still has the old
-  spec. Restart it after the Brain API, re-run `sync_tools` and `embed_tools`, then restart the
+- **Analytics tools fail with 503 "Sign-in is not set up":** the Analytics API can't read the key at
+  `FACTIGENT_JWT_PUBLIC_KEY_PATH`.
+- **An Analytics API endpoint is missing from answers:** it isn't in `/v3/api-docs/chat`, or the MCP
+  server still has the old spec. Restart it after the Analytics API, re-run `sync_tools` and `embed_tools`, then restart the
   CLI or chat API.
 - **`FastMCPDeprecationWarning: Accessing Tool.inputSchema is deprecated`:** harmless.
 
@@ -252,7 +254,7 @@ running with `BRAIN_AUTH_ENABLED=false`.
 | Show the latest alarms for Capsule_Polishing | `/dashboard/live-alarms` |
 | Show the health trend of Capsule_Filling last week | `/dashboard/health-trend` |
 
-## Questions to test with (Brain API)
+## Questions to test with (Analytics API)
 
 | Question | Expected tool |
 |---|---|
@@ -265,6 +267,9 @@ running with `BRAIN_AUTH_ENABLED=false`.
 | Was Capsule_Polishing's brush RPM higher today than yesterday? | `compareParamPeriods` |
 | What is the health of Capsule_Filling? | `getMachineParameterHealth` |
 | Is Capsule_Filling getting healthier or worse this week? | `getMachineHealthHistory` |
+| What is the OEE of MACH-1? | `getOeeSummary` |
+| What is our first-pass yield today? | `getPanelKpis` |
+| Which shift is running now? | `listShifts` |
 
 ## Local LLM
 

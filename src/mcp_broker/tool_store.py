@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from psycopg.types.json import Jsonb
 
@@ -573,6 +573,46 @@ class ToolStore:
             await conn.commit()
 
         return saved_count
+
+    async def delete_missing(
+        self,
+        current: dict[str, list[ToolDescriptor]],
+        configured_servers: Iterable[str],
+    ) -> int:
+        """
+        Delete tools that no MCP server offers any more, so that they don't
+        take places in the search results.
+
+        A configured server that returned no tools keeps its old ones: it is
+        more likely broken than empty.
+        """
+
+        silent = [
+            name
+            for name in configured_servers
+            if not current.get(name)
+        ]
+        keep = [
+            f"{server_name}/{tool.name}"
+            for server_name, tools in current.items()
+            for tool in tools
+        ]
+
+        async with self.db.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    DELETE FROM mcp_tools
+                    WHERE NOT (server_name = ANY(%s))
+                      AND NOT (server_name || '/' || tool_name = ANY(%s))
+                    """,
+                    (silent, keep),
+                )
+                deleted = cur.rowcount
+
+            await conn.commit()
+
+        return deleted
 
     async def count_tools(self) -> int:
         async with self.db.pool.connection() as conn:

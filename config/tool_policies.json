@@ -24,8 +24,8 @@
       "keywords": [],
       "enabled": true
     },
-    "brain": {
-      "domain": "process_parameters",
+    "analytics": {
+      "domain": "plant_analytics",
       "operation": "read",
       "required_scopes": [],
       "required_roles": [],
@@ -34,6 +34,11 @@
     }
   },
   "tools": {
+    "predictive_maintenance.machine_parameter_count_dashboard_machine_parameter_coun": {
+      "domain": "predictive_maintenance",
+      "summary": "Hidden: analytics.listMachines answers the same question from live data",
+      "enabled": false
+    },
     "factigent_api.get_latest_readings": {
       "domain": "telemetry",
       "operation": "read",
