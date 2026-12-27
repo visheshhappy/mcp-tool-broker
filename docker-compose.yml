@@ -14,7 +14,7 @@ x-broker: &broker
 # Inside a container, 127.0.0.1 is the container itself, so these replace .env's local addresses.
 x-broker-settings: &broker-settings
   DATABASE_URL: postgresql://factigent_app:factigent_dev_password@postgres:5432/factigent_chatbot
-  MCP_SERVERS_JSON: '{"predictive_maintenance":"http://mcp-predictive-maintenance:8001/mcp","brain":"http://mcp-brain:8004/mcp"}'
+  MCP_SERVERS_JSON: '{"predictive_maintenance":"http://mcp-predictive-maintenance:8001/mcp","analytics":"http://mcp-analytics:8005/mcp"}'
   LOCAL_LLM_BASE_URL: ${DOCKER_LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
   # Can also be set for one run: LLM_PROVIDER=local docker compose up
   LLM_PROVIDER: ${LLM_PROVIDER:-openai}
@@ -53,15 +53,17 @@ services:
       timeout: 5s
       retries: 10
 
-  brain-api:
-    image: factigent-brain-api
-    build: ${BRAIN_API_DIR:-../factigent-brain-api}
+  analytics-api:
+    image: factigent-analytics-api
+    build: ${ANALYTICS_API_DIR:-../factigent/factigent-analytics-api}
     # A name without a value is passed on from .env, and left out when .env doesn't have it.
     environment:
-      - CLICKHOUSE_URL
-      - CLICKHOUSE_USER
+      - CLICKHOUSE_JDBC_URL=${CLICKHOUSE_URL:-}
+      - CLICKHOUSE_USERNAME=${CLICKHOUSE_USER:-default}
       - CLICKHOUSE_PASSWORD
       - CLICKHOUSE_DATABASE
+      - MONGODB_URI
+      - MONGODB_DATABASE
       - BRAIN_AUTH_ENABLED
       - BRAIN_ALLOWED_ROLES
       - FACTIGENT_JWT_ISSUER
@@ -70,29 +72,31 @@ services:
       - ${FACTIGENT_JWT_PUBLIC_KEY_PATH:-/dev/null}:/run/factigent/public_key:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Not 8080, so that it can run next to an Analytics API started from an IDE.
     ports:
-      - "127.0.0.1:${BRAIN_PORT:-8090}:8090"
-    # The spec, not /actuator/health: that one is down whenever ClickHouse is, and the chat can
+      - "127.0.0.1:${ANALYTICS_PORT:-8090}:8080"
+    # The spec, not /actuator/health: that one is down whenever a database is, and the chat can
     # still answer Predictive Maintenance questions then.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:8090/v3/api-docs"]
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:8080/v3/api-docs/chat"]
       interval: 5s
       timeout: 5s
       retries: 5
       start_period: 90s
 
-  mcp-brain:
+  mcp-analytics:
     <<: *broker
     command: python -m mcp_broker.mcp_server
     environment:
-      OPENAPI_SOURCE_NAME: brain
-      OPENAPI_SOURCES_JSON: '{"brain":{"openapi_url":"http://brain-api:8090/v3/api-docs","api_base_url":"http://brain-api:8090"}}'
+      OPENAPI_SOURCE_NAME: analytics
+      # /chat lists only the operations meant for the chat, not the whole API.
+      OPENAPI_SOURCES_JSON: '{"analytics":{"openapi_url":"http://analytics-api:8080/v3/api-docs/chat","api_base_url":"http://analytics-api:8080"}}'
       MCP_HOST: 0.0.0.0
-      MCP_PORT: 8004
+      MCP_PORT: 8005
     healthcheck: *mcp-healthcheck
     # It reads the API's spec once, at startup.
     depends_on:
-      brain-api:
+      analytics-api:
         condition: service_healthy
 
   mcp-predictive-maintenance:
@@ -117,9 +121,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      mcp-brain:
-        condition: service_healthy
       mcp-predictive-maintenance:
+        condition: service_healthy
+      mcp-analytics:
         condition: service_healthy
 
   chat-api:

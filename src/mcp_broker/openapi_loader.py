@@ -397,6 +397,6 @@ mcp = FastMCP.from_openapi(
     # Pass the user's Factigent token from the broker on to the API, and
     # nothing else from the MCP request. (FastMCP never forwards the
     # Authorization header, so the token travels as Fact-Auth-Token, which
-    # the Factigent gateway and the Brain API both accept.)
+    # the Factigent gateway and the Analytics API both accept.)
     forward_client_headers={"fact-auth-token"},
 )

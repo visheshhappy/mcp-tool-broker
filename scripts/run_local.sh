@@ -13,7 +13,7 @@
 #                                 embed_tools) before the chat API starts
 #
 # Settings come from .env, as for the other commands. CHAT_PORT (default 8100)
-# sets the chat API's port. The APIs themselves (the Brain API, Predictive
+# sets the chat API's port. The APIs themselves (the Analytics API, Predictive
 # Maintenance) and the pgvector store must already be running.
 set -euo pipefail
 
