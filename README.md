@@ -106,7 +106,7 @@ steps below.
 | Source | API it wraps | MCP server |
 |---|---|---|
 | `predictive_maintenance` | Predictive Maintenance API (dev cluster) | `http://127.0.0.1:8001/mcp` |
-| `analytics` | Factigent Analytics API, run locally on 8080. Its `/v3/api-docs/chat` spec lists only the operations meant for the chat | `http://127.0.0.1:8005/mcp` |
+| `analytics` | Factigent Analytics API, run locally on 8080. Its `/api/v1/d/api-docs/chat` spec lists only the operations meant for the chat | `http://127.0.0.1:8005/mcp` |
 
 Start the Analytics API first: its MCP server reads the API's spec once at startup.
 
@@ -238,7 +238,7 @@ Analytics API running with `BRAIN_AUTH_ENABLED=false`.
   token. Restart it.
 - **Analytics tools fail with 503 "Sign-in is not set up":** the Analytics API can't read the key at
   `FACTIGENT_JWT_PUBLIC_KEY_PATH`.
-- **An Analytics API endpoint is missing from answers:** it isn't in `/v3/api-docs/chat`, or the MCP
+- **An Analytics API endpoint is missing from answers:** it isn't in `/api/v1/d/api-docs/chat`, or the MCP
   server still has the old spec. Restart it after the Analytics API, re-run `sync_tools` and `embed_tools`, then restart the
   CLI or chat API.
 - **`FastMCPDeprecationWarning: Accessing Tool.inputSchema is deprecated`:** harmless.

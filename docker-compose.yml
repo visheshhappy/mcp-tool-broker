@@ -78,7 +78,7 @@ services:
     # The spec, not /actuator/health: that one is down whenever a database is, and the chat can
     # still answer Predictive Maintenance questions then.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:8080/v3/api-docs/chat"]
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:8080/api/v1/d/api-docs/chat"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -90,7 +90,7 @@ services:
     environment:
       OPENAPI_SOURCE_NAME: analytics
       # /chat lists only the operations meant for the chat, not the whole API.
-      OPENAPI_SOURCES_JSON: '{"analytics":{"openapi_url":"http://analytics-api:8080/v3/api-docs/chat","api_base_url":"http://analytics-api:8080"}}'
+      OPENAPI_SOURCES_JSON: '{"analytics":{"openapi_url":"http://analytics-api:8080/api/v1/d/api-docs/chat","api_base_url":"http://analytics-api:8080"}}'
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8005
     healthcheck: *mcp-healthcheck
